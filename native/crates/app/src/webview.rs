@@ -276,8 +276,8 @@ impl Resources {
             return true;
         }
         if resource.scheme == "file" {
-            let bytes = std::fs::read(crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path)).ok();
-            respond(resource_response(&resource.path, bytes, range.as_deref()));
+            let fs_path = crate::uri::fs_path(&resource.scheme, &resource.authority, &resource.path);
+            respond(serve_local_file(Path::new(&fs_path), &resource.path, range.as_deref()));
             return true;
         }
         let path = resource.path.clone();
@@ -417,7 +417,10 @@ fn is_contained_on(resource: &files::Resource, roots: &[files::Resource], window
     }
     match (std::fs::canonicalize(&path), std::fs::canonicalize(fs_path(root))) {
         (Ok(real), Ok(real_root)) => real.starts_with(real_root),
-        _ => true,
+        // Fail closed if target exists (e.g. symlink) while root cannot be canonicalized.
+        (Ok(_), Err(_)) => false,
+        // Missing target will 404 on open; fail closed on permission/symlink-loop errors.
+        (Err(error), _) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
 
@@ -496,6 +499,51 @@ fn host_message(id: &str, text: &str) -> Option<WebviewEvent> {
     let channel = message.remove("channel").and_then(|channel| channel.as_str().map(str::to_string)).unwrap_or_default();
     let data = message.remove("data").unwrap_or(Value::Null);
     Some(WebviewEvent { id: id.to_string(), channel, data, read: None })
+}
+
+/// Maximum bytes read into RAM for a single webview local file response (256 MiB).
+const MAX_WEBVIEW_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Serves a local `file:` resource with bounded memory and true byte-range seeking for HTTP Range requests.
+fn serve_local_file(fs_path: &Path, resource_path: &str, range: Option<&str>) -> Response {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(fs_path) else {
+        return (404, Vec::new(), Vec::new());
+    };
+    let Ok(metadata) = file.metadata() else {
+        return (404, Vec::new(), Vec::new());
+    };
+    if !metadata.is_file() {
+        return (404, Vec::new(), Vec::new());
+    }
+    let total_len = metadata.len();
+    let mut headers = vec![
+        ("Content-Type", mime_type(Path::new(resource_path)).to_string()),
+        ("Access-Control-Allow-Origin", "*".to_string()),
+        ("Cache-Control", "no-cache".to_string()),
+    ];
+    if let Some((start, raw_end)) = range.and_then(|header| byte_range(header, total_len)) {
+        let end = raw_end.min(start.saturating_add(MAX_WEBVIEW_FILE_BYTES - 1));
+        let count = end - start + 1;
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return (404, Vec::new(), Vec::new());
+        }
+        let mut buf = Vec::with_capacity(count.min(1024 * 1024) as usize);
+        if file.take(count).read_to_end(&mut buf).is_err() {
+            return (404, Vec::new(), Vec::new());
+        }
+        headers.push(("Content-Range", format!("bytes {start}-{}/{total_len}", start + buf.len().saturating_sub(1) as u64)));
+        headers.push(("Accept-Ranges", "bytes".to_string()));
+        return (206, headers, buf);
+    }
+    if total_len > MAX_WEBVIEW_FILE_BYTES {
+        return (413, Vec::new(), Vec::new());
+    }
+    let mut buf = Vec::with_capacity(total_len.min(1024 * 1024) as usize);
+    if file.take(MAX_WEBVIEW_FILE_BYTES).read_to_end(&mut buf).is_err() {
+        return (404, Vec::new(), Vec::new());
+    }
+    (200, headers, buf)
 }
 
 /// The answer to a resource load: 404 when the read failed, else the bytes or the byte range asked for.
