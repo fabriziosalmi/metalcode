@@ -261,7 +261,7 @@ export function renderHistoryHtml(entries: HistoryEntry[]): string {
 				e.leaks.status === 'ok' ? `${e.leaks.leaks_count} (${e.leaks.leaked_bytes} B)` : e.leaks.status;
 			const badge = e.gate_ok
 				? `<span class="badge pass">PASS</span>`
-				: `<span class="badge fail" title="${esc(e.gate_failures.join('; '))}">FAIL</span>`;
+				: `<span class="badge fail">FAIL</span><div class="muted">${esc(e.gate_failures.join('; '))}</div>`;
 			return `
 			<tr>
 				<td><strong>${esc(e.label)}</strong><div class="muted">${esc(e.timestamp.slice(0, 19).replace('T', ' '))}</div></td>

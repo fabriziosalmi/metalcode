@@ -1745,21 +1745,37 @@ impl Workbench {
     /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
     /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
     /// empty here, or `nameLong` when it is empty, with the title decorations.
-    /// Schedules Cold Session Freeze after `RSCODE_COLD_FREEZE_SECS` (default 180 s) whenever a window becomes
-    /// unfocused or occluded (disabled in `cfg!(test)` so `gpui::test` never parks on background timers).
-    fn schedule_cold_freeze(&mut self, cx: &mut Context<Self>) {
-        if cfg!(test) || self.session_frozen {
+    /// Never-Freeze Guard: protects active terminals, active debug sessions, and unsaved dirty editors.
+    fn can_freeze_session(&self) -> bool {
+        !self.session_frozen
+            && self.terminal_view.instances.is_empty()
+            && self.debug.sessions.is_empty()
+            && !self.editors.all_editors().any(|e| e.is_dirty())
+    }
+
+    /// Schedules a one-shot Cold Session Freeze timer after `RSCODE_FREEZE_DELAY_MS` or `RSCODE_COLD_FREEZE_SECS`
+    /// (default 180 s) whenever a window becomes unfocused or occluded (disabled in `cfg!(test)`).
+    fn schedule_cold_freeze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if cfg!(test) || !self.can_freeze_session() {
             return;
         }
-        let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
-        if freeze_secs == 0 {
-            return;
-        }
-        self.cold_freeze_timer = Some(cx.spawn(async move |workbench, cx| {
-            cx.background_executor().timer(std::time::Duration::from_secs(freeze_secs)).await;
-            let _ = workbench.update(cx, |workbench, cx| {
-                if (!workbench.window_active || workbench.window_occluded) && !workbench.session_frozen {
-                    workbench.freeze_session(cx);
+        let delay = if let Ok(ms) = std::env::var("RSCODE_FREEZE_DELAY_MS").and_then(|v| v.parse::<u64>().map_err(|_| std::env::VarError::NotPresent)) {
+            if ms == 0 {
+                return;
+            }
+            std::time::Duration::from_millis(ms)
+        } else {
+            let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
+            if freeze_secs == 0 {
+                return;
+            }
+            std::time::Duration::from_secs(freeze_secs)
+        };
+        self.cold_freeze_timer = Some(cx.spawn_in(window, async move |workbench, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = workbench.update_in(cx, |workbench, window, cx| {
+                if (!workbench.window_active || workbench.window_occluded) && workbench.can_freeze_session() {
+                    workbench.freeze_session(window, cx);
                 }
             });
         }));
@@ -1783,7 +1799,7 @@ impl Workbench {
             if let Some(pid) = self.exthost_pid {
                 crate::power::set_process_background_throttle(pid, true);
             }
-            self.schedule_cold_freeze(cx);
+            self.schedule_cold_freeze(window, cx);
         }
     }
 
@@ -1800,7 +1816,7 @@ impl Workbench {
             }
             *self.cursor_blink.borrow_mut() = Default::default();
             crate::power::release_free_pages();
-            self.schedule_cold_freeze(cx);
+            self.schedule_cold_freeze(window, cx);
         } else {
             if self.window_active {
                 self.cold_freeze_timer = None;
@@ -1816,9 +1832,10 @@ impl Workbench {
     }
 
     /// Cold Session Freeze: snapshots lightweight session state to an Apple `libcompression` LZ4 file on APFS,
-    /// clears explorer caches, cleanly stops this window's Bun Extension Host, and relieves Darwin malloc pages.
-    pub(crate) fn freeze_session(&mut self, cx: &mut Context<Self>) {
-        if self.session_frozen || !self.terminal_view.instances.is_empty() {
+    /// clears explorer caches, stops this window's Bun Extension Host, shrinks its Metal IOSurface drawables to 1x1,
+    /// and relieves free Darwin malloc pages via `malloc_zone_pressure_relief`.
+    pub(crate) fn freeze_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_freeze_session() {
             return;
         }
         let open_paths: Vec<String> = self.editors.all_editors().map(|e| e.document().path.display().to_string()).collect();
@@ -1841,15 +1858,20 @@ impl Workbench {
         self.stop_extension_host(cx);
         self.exthost_pid = None;
         self.session_frozen = true;
+        crate::power::set_window_metal_surfaces_frozen(window, true);
         crate::power::release_free_pages();
     }
 
-    /// Transparently wakes a frozen session when the user returns to the window.
+    /// Transparently wakes a frozen session when the user returns to the window: restores Metal drawables first
+    /// for an instant interactive frame (<16 ms), then restarts the Extension Host in the background.
     pub(crate) fn thaw_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.session_frozen {
             return;
         }
         self.session_frozen = false;
+        crate::power::set_window_metal_surfaces_frozen(window, false);
+        window.refresh();
+        cx.notify();
         self.start_extension_hosts(window, cx);
     }
 

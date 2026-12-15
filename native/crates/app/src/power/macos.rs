@@ -486,6 +486,52 @@ pub fn set_process_background_throttle(pid: u32, background: bool) {
     }
 }
 
+/// Shrinks or restores the backing `CAMetalLayer` drawable surfaces of `window` on Cold Session Freeze / Thaw.
+/// Shrinking `drawableSize` to 1x1 and clearing `contents` lets CoreAnimation/Metal physically deallocate the
+/// ~24 MiB of Retina IOSurface backing buffers while the window is parked, restoring them immediately on thaw.
+pub fn set_window_metal_surfaces_frozen(window: &gpui::Window, frozen: bool) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+    let Some(metal_class) = objc2::runtime::AnyClass::get(c"CAMetalLayer") else { return };
+    // SAFETY: `appkit.ns_view` is the live NSView backing this GPUI window on the main thread.
+    let ns_view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    let scale = ns_view.window().map(|w| w.backingScaleFactor()).unwrap_or(2.0);
+    let bounds = ns_view.bounds();
+    let target_size = if frozen {
+        objc2_foundation::NSSize::new(1.0, 1.0)
+    } else {
+        objc2_foundation::NSSize::new((bounds.size.width * scale).max(1.0), (bounds.size.height * scale).max(1.0))
+    };
+    let nil = std::ptr::null::<objc2::runtime::AnyObject>();
+    // SAFETY: main thread; `ns_view` and its CoreAnimation layer hierarchy are live AppKit objects.
+    unsafe {
+        let root_layer: *mut objc2::runtime::AnyObject = objc2::msg_send![ns_view, layer];
+        if root_layer.is_null() {
+            return;
+        }
+        let apply = |layer: *mut objc2::runtime::AnyObject| {
+            let is_metal: bool = objc2::msg_send![layer, isKindOfClass: metal_class];
+            if is_metal {
+                let _: () = objc2::msg_send![layer, setDrawableSize: target_size];
+                if frozen {
+                    let _: () = objc2::msg_send![layer, setContents: nil];
+                }
+            }
+        };
+        apply(root_layer);
+        let sublayers: *mut objc2::runtime::AnyObject = objc2::msg_send![root_layer, sublayers];
+        if !sublayers.is_null() {
+            let count: usize = objc2::msg_send![sublayers, count];
+            for i in 0..count {
+                let sub: *mut objc2::runtime::AnyObject = objc2::msg_send![sublayers, objectAtIndex: i];
+                if !sub.is_null() {
+                    apply(sub);
+                }
+            }
+        }
+    }
+}
+
 /// RAII guard that removes the `NSWindowDidChangeOcclusionStateNotification` observer from `NSNotificationCenter`
 /// when the owning `Workbench` drops, preventing per-window observer leaks.
 pub struct WindowOcclusionGuard {

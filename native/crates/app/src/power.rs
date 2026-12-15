@@ -17,7 +17,7 @@ pub use linux::{animations_disabled, on_battery_power, system_idle_time, thermal
 #[cfg(target_os = "macos")]
 use macos::{Assertion, create_assertion, release_assertion, screen_locked};
 #[cfg(target_os = "macos")]
-pub use macos::{WindowOcclusionGuard, lz4_compress, lz4_decompress, on_battery_power, release_free_pages, set_file_nocache, set_process_background_throttle, set_thread_qos, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
+pub use macos::{WindowOcclusionGuard, lz4_compress, lz4_decompress, on_battery_power, release_free_pages, set_file_nocache, set_process_background_throttle, set_thread_qos, set_window_metal_surfaces_frozen, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadQos {
@@ -66,6 +66,9 @@ pub fn watch_window_occlusion(_window: &gpui::Window, _events: futures::channel:
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_process_background_throttle(_pid: u32, _background: bool) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_window_metal_surfaces_frozen(_window: &gpui::Window, _frozen: bool) {}
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
