@@ -24,10 +24,13 @@ define_class!(
     impl DisplayLinkTarget {
         #[unsafe(method(displayLinkFired:))]
         fn display_link_fired(&self, _link: &CADisplayLink) {
-            // The callback may drop its `DisplayLink`, which calls `invalidate`
-            // and releases the link's strong reference to `self`.
-            let target = self.retain();
-            (target.ivars().callback)();
+            // Drain transient ObjC objects on every vsync tick so background sessions never accumulate autoreleased allocations.
+            objc2::rc::autoreleasepool(|_| {
+                // The callback may drop its `DisplayLink`, which calls `invalidate`
+                // and releases the link's strong reference to `self`.
+                let target = self.retain();
+                (target.ivars().callback)();
+            });
         }
     }
 );
@@ -98,6 +101,16 @@ impl DisplayLink {
         create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
     ) -> Retained<CADisplayLink> {
         let link = create(target, sel!(displayLinkFired:));
+        // Adaptive ProMotion frame pacing (macOS 14+): allow 30–120 Hz with 60 Hz preferred for typing/UI,
+        // scaling up to 120 Hz on active scroll/gesture bursts and 0 Hz when paused.
+        if link.respondsToSelector(sel!(setPreferredFrameRateRange:)) {
+            let range = objc2_quartz_core::CAFrameRateRange {
+                minimum: 30.0,
+                maximum: 120.0,
+                preferred: 60.0,
+            };
+            link.setPreferredFrameRateRange(range);
+        }
         link.setPaused(paused);
         // SAFETY: `DisplayLinkTarget` is main-thread-only, so this runs on the
         // main thread, and the main run loop outlives the link.

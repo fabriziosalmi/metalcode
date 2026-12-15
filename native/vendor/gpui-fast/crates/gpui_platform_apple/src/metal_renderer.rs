@@ -26,10 +26,10 @@ use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBuffer, MTLClearColor, MTLCommandBuffer,
     MTLCommandEncoder, MTLCommandQueue, MTLCompareFunction, MTLCreateSystemDefaultDevice,
     MTLDepthStencilDescriptor, MTLDepthStencilState, MTLDevice, MTLDrawable, MTLGPUFamily,
-    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
-    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
-    MTLResourceOptions, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage, MTLViewport,
+    MTLLibrary, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLPurgeableState,
+    MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResource, MTLResourceOptions, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 #[cfg(any(test, feature = "headless-renderer"))]
 use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLRegion, MTLSize};
@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 
 #[cfg(feature = "bench-support")]
 use std::collections::VecDeque;
-use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
+use std::{cell::{Cell, OnceCell}, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -96,8 +96,12 @@ impl InstanceBufferPool {
         device: &ProtocolObject<dyn MTLDevice>,
         unified_memory: bool,
     ) -> Result<InstanceBuffer> {
-        if let Some(buffer) = self.buffers.pop() {
-            return Ok(buffer);
+        while let Some(buffer) = self.buffers.pop() {
+            if buffer.metal_buffer.setPurgeableState(MTLPurgeableState::NonVolatile)
+                != MTLPurgeableState::Empty
+            {
+                return Ok(buffer);
+            }
         }
         let options = if unified_memory {
             MTLResourceOptions::StorageModeShared
@@ -118,8 +122,181 @@ impl InstanceBufferPool {
 
     pub(crate) fn release(&mut self, buffer: InstanceBuffer) {
         if buffer.size == self.buffer_size {
+            buffer
+                .metal_buffer
+                .setPurgeableState(MTLPurgeableState::Volatile);
             self.buffers.push(buffer)
         }
+    }
+}
+
+#[derive(Clone)]
+struct SharedMetalContext {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    is_apple_gpu: bool,
+    is_unified_memory: bool,
+    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    sprite_atlas: Arc<MetalAtlas>,
+}
+
+impl SharedMetalContext {
+    fn build(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self> {
+        #[cfg(feature = "runtime_shaders")]
+        let library = device
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(SHADERS_SOURCE_FILE),
+                Some(&objc2_metal::MTLCompileOptions::new()),
+            )
+            .context("building Metal library")?;
+        #[cfg(not(feature = "runtime_shaders"))]
+        let library = device
+            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
+                SHADERS_METALLIB,
+            ))
+            .context("loading Metal library")?;
+
+        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
+        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+
+        let path_tiles_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "path_tiles",
+            "path_tile_vertex",
+            "path_tile_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let shadows_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "shadows",
+            "shadow_vertex",
+            "shadow_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let quads_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "quads",
+            "quad_vertex",
+            "quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let opaque_quads_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "opaque_quads",
+            "opaque_quad_vertex",
+            "opaque_quad_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            false,
+        )?;
+        let underlines_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "underlines",
+            "underline_vertex",
+            "underline_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let monochrome_sprites_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "monochrome_sprites",
+            "monochrome_sprite_vertex",
+            "monochrome_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let polychrome_sprites_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "polychrome_sprites",
+            "polychrome_sprite_vertex",
+            "polychrome_sprite_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let surfaces_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "surfaces",
+            "surface_vertex",
+            "surface_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+        let native_views_pipeline_state = build_pipeline_state(
+            &device,
+            &library,
+            "native_views",
+            "native_view_vertex",
+            "native_view_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+            true,
+        )?;
+
+        let depth_write_state = build_depth_stencil_state(&device, true)?;
+        let depth_test_state = build_depth_stencil_state(&device, false)?;
+        let command_queue = crate::fast::dynamic_textures::command_queue(&device)?;
+        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
+        #[expect(
+            clippy::arc_with_non_send_sync,
+            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
+        )]
+        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        crate::fast::dynamic_textures::init(device.clone(), supports_shared_storage);
+
+        Ok(Self {
+            device,
+            library,
+            is_apple_gpu,
+            is_unified_memory,
+            command_queue,
+            path_tiles_pipeline_state,
+            shadows_pipeline_state,
+            quads_pipeline_state,
+            opaque_quads_pipeline_state,
+            underlines_pipeline_state,
+            monochrome_sprites_pipeline_state,
+            polychrome_sprites_pipeline_state,
+            surfaces_pipeline_state,
+            native_views_pipeline_state,
+            depth_write_state,
+            depth_test_state,
+            sprite_atlas,
+        })
+    }
+
+    fn shared_for_window() -> Result<Self> {
+        thread_local! {
+            static SHARED: OnceCell<SharedMetalContext> = const { OnceCell::new() };
+        }
+        SHARED.with(|cell| {
+            if let Some(ctx) = cell.get() {
+                return Ok(ctx.clone());
+            }
+            let device = MetalRenderer::create_device()?;
+            let ctx = Self::build(device)?;
+            let _ = cell.set(ctx.clone());
+            Ok(ctx)
+        })
     }
 }
 
@@ -207,7 +384,9 @@ impl MetalRenderer {
         // Support direct-to-display rendering if the window is not transparent
         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
         layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
+        // Double-buffering (2 drawables instead of 3) cuts per-window Retina IOSurface memory by 33%
+        // across multi-session windows while CADisplayLink presents immediately.
+        layer.setMaximumDrawableCount(2);
         layer.setNeedsDisplayOnBoundsChange(true);
         // UIKit sizes a view's backing layer itself; only AppKit-hosted
         // layers need to track their superlayer's bounds.
@@ -263,124 +442,16 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
-        #[cfg(feature = "runtime_shaders")]
-        let library = device
-            .newLibraryWithSource_options_error(
-                &NSString::from_str(SHADERS_SOURCE_FILE),
-                Some(&objc2_metal::MTLCompileOptions::new()),
-            )
-            .context("building Metal library")?;
-        #[cfg(not(feature = "runtime_shaders"))]
-        let library = device
-            .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
-                SHADERS_METALLIB,
-            ))
-            .context("loading Metal library")?;
-
-        // Shared memory can be used only if CPU and GPU share the same memory space.
-        // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
-        // iOS does not support managed resources. Its simulator may report a
-        // non-unified host GPU even though resources must still use shared storage.
-        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
-        // Only Apple GPUs can create shared-storage textures on macOS.
-        // https://developer.apple.com/documentation/metal/mtlgpufamily
-        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
-
-        let path_tiles_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "path_tiles",
-            "path_tile_vertex",
-            "path_tile_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let shadows_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "shadows",
-            "shadow_vertex",
-            "shadow_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "quads",
-            "quad_vertex",
-            "quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let opaque_quads_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "opaque_quads",
-            "opaque_quad_vertex",
-            "opaque_quad_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            false,
-        )?;
-        let underlines_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "underlines",
-            "underline_vertex",
-            "underline_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let monochrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let polychrome_sprites_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let surfaces_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "surfaces",
-            "surface_vertex",
-            "surface_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true,
-        )?;
-        let native_views_pipeline_state = build_pipeline_state(
-            &device,
-            &library,
-            "native_views",
-            "native_view_vertex",
-            "native_view_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            true, // fast rounded clips blend partially covered native-view holes.
-        )?;
-
-        let backdrop = crate::fast::backdrop::Backdrop::new(&device, &library)?;
-
-        let depth_write_state = build_depth_stencil_state(&device, true)?;
-        let depth_test_state = build_depth_stencil_state(&device, false)?;
-
-        let command_queue = crate::fast::dynamic_textures::command_queue(&device)?;
-        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        #[expect(
-            clippy::arc_with_non_send_sync,
-            reason = "PlatformWindow::sprite_atlas requires Arc, not Send or Sync"
-        )]
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        crate::fast::dynamic_textures::init(device.clone(), supports_shared_storage);
+        let shared = if layer.is_some() {
+            SharedMetalContext::shared_for_window()?
+        } else {
+            SharedMetalContext::build(device)?
+        };
+        let device = shared.device;
+        if let Some(layer) = &layer {
+            layer.setDevice(Some(&device));
+        }
+        let backdrop = crate::fast::backdrop::Backdrop::new(&device, &shared.library)?;
         let mut cache = ptr::null_mut();
         // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
         let status = unsafe {
@@ -398,28 +469,28 @@ impl MetalRenderer {
             device,
             layer,
             presents_with_transaction: false,
-            is_apple_gpu,
-            is_unified_memory,
+            is_apple_gpu: shared.is_apple_gpu,
+            is_unified_memory: shared.is_unified_memory,
             opaque,
             shows_native_views: false,
             fast_layers: Default::default(),
             fast_missed_present: crate::fast::missed_present::MissedPresent::default(),
             backdrop,
-            command_queue,
-            path_tiles_pipeline_state,
-            shadows_pipeline_state,
-            quads_pipeline_state,
-            opaque_quads_pipeline_state,
-            underlines_pipeline_state,
-            monochrome_sprites_pipeline_state,
-            polychrome_sprites_pipeline_state,
-            surfaces_pipeline_state,
-            native_views_pipeline_state,
-            depth_write_state,
-            depth_test_state,
+            command_queue: shared.command_queue,
+            path_tiles_pipeline_state: shared.path_tiles_pipeline_state,
+            shadows_pipeline_state: shared.shadows_pipeline_state,
+            quads_pipeline_state: shared.quads_pipeline_state,
+            opaque_quads_pipeline_state: shared.opaque_quads_pipeline_state,
+            underlines_pipeline_state: shared.underlines_pipeline_state,
+            monochrome_sprites_pipeline_state: shared.monochrome_sprites_pipeline_state,
+            polychrome_sprites_pipeline_state: shared.polychrome_sprites_pipeline_state,
+            surfaces_pipeline_state: shared.surfaces_pipeline_state,
+            native_views_pipeline_state: shared.native_views_pipeline_state,
+            depth_write_state: shared.depth_write_state,
+            depth_test_state: shared.depth_test_state,
             depth_texture: None,
             instance_buffer_pool,
-            sprite_atlas,
+            sprite_atlas: shared.sprite_atlas,
             core_video_texture_cache,
             #[cfg(any(test, feature = "headless-renderer"))]
             headless_render_target: None,
@@ -471,6 +542,10 @@ impl MetalRenderer {
     }
 
     pub fn draw(&mut self, scene: &Scene) {
+        objc2::rc::autoreleasepool(|_| self.draw_inner(scene));
+    }
+
+    fn draw_inner(&mut self, scene: &Scene) {
         let layer = match &self.layer {
             Some(l) => l.clone(),
             None => {
