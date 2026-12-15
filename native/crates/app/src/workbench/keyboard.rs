@@ -496,15 +496,40 @@ impl Workbench {
     /// `key_context` with `listScrollAtBoundary`, which only keybindings read (listCommands.ts,
     /// widgetNavigationCommands.ts). A draw that read it would depend on the focused list's scroll offset, so every
     /// part that evaluates a menu's `when` drew again on each frame of an Explorer scroll.
-    pub fn keybinding_context(&self, window: &Window) -> HashMap<String, Value> {
-        let mut context = self.key_context(window);
-        self.list_scroll_context(window, &mut context);
+    pub fn keybinding_context(&self, window: &Window) -> crate::contextkey::ContextMap {
+        let mut context = self.key_context_map(window);
+        self.list_scroll_context(window, &mut context.overrides);
         context
     }
 
-    /// The context keys the keybindings' `when` clauses see: the keys extensions set, then the focused part's.
-    pub fn key_context(&self, window: &Window) -> HashMap<String, Value> {
-        let mut context = self.settings.lock().unwrap().configuration.context_keys();
+    /// Global context keys for extension view `when` clauses: configuration, extension `setContext`, workspace state
+    /// and trust (#464), without per-focus keys or cloning the configuration map (#498).
+    pub(super) fn view_context(&self) -> crate::contextkey::ContextMap {
+        let base = self.settings.lock().unwrap().configuration.context_keys_arc();
+        let mut map = crate::contextkey::ContextMap::with_base(base, self.context_keys.len() + 16);
+        map.extend(self.context_keys.clone());
+        let workbench_state = match self.workspace() {
+            None => "empty",
+            Some(workspace) if workspace.file.is_some() => "workspace",
+            Some(_) => "folder",
+        };
+        map.insert("workbenchState".into(), json!(workbench_state));
+        map.insert("workspaceFolderCount".into(), json!(self.workspace().map_or(0, |workspace| workspace.folders.len())));
+        map.insert("workspaceHasVirtualContent".into(), json!(self.workspace().is_some_and(|workspace| workspace.has_virtual_content())));
+        let virtual_scheme = self.workspace().and_then(|workspace| workspace.virtual_location()).map_or("", |uri| uri.scheme.as_str());
+        map.insert("virtualWorkspace".into(), json!(virtual_scheme));
+        map.insert("remoteName".into(), json!(""));
+        map.insert("isWorkspaceTrustEnabled".into(), json!(self.workspace_trust.enabled));
+        map.insert("isWorkspaceTrusted".into(), json!(self.workspace_trust.is_trusted()));
+        map.insert("hasLocalServer".into(), json!(true));
+        map.insert("hasGallery".into(), json!(self.stores.enabled().next().is_some()));
+        map
+    }
+
+    /// The context keys the keybindings' `when` clauses see, backed by a shared `Arc` of `config.*` keys (#498).
+    pub fn key_context_map(&self, window: &Window) -> crate::contextkey::ContextMap {
+        let base = self.settings.lock().unwrap().configuration.context_keys_arc();
+        let mut context = HashMap::with_capacity(self.context_keys.len() + 96);
         context.insert("isEditContextSupported".into(), json!(crate::webview::EDIT_CONTEXT_SUPPORTED));
         context.extend(self.context_keys.clone());
         // update.ts CONTEXT_UPDATE_STATE.
@@ -751,7 +776,12 @@ impl Workbench {
         self.task_context(&mut context);
         self.timeline_context(window, &mut context);
         self.accessibility_context(&mut context);
-        context
+        crate::contextkey::ContextMap { base, overrides: context }
+    }
+
+    /// Owned `HashMap` version of `key_context_map` for cold paths (context menus, tests) that mutate or store the map.
+    pub fn key_context(&self, window: &Window) -> HashMap<String, Value> {
+        self.key_context_map(window).to_hash_map()
     }
 
     /// `openGlobalKeybindingSettings(textual: true)`: opens keybindings.json, created with upstream's header first;

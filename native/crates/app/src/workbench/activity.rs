@@ -180,7 +180,7 @@ impl Workbench {
     }
 
     pub(super) fn composite_title(&self, title: &str, container: &str, window: &Window) -> String {
-        let mut text = self.keybindings.resolver.append_keybinding(title, container, &self.key_context(window));
+        let mut text = self.keybindings.resolver.append_keybinding(title, container, &self.key_context_map(window));
         for description in visible_badge_descriptions(self.container_activities(container, true)) {
             text = format!("{text} - {description}");
         }

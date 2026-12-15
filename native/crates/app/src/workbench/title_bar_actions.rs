@@ -96,7 +96,7 @@ impl Workbench {
     }
 
     /// `MenuId.TitleBar`'s groups but `0_leading` and `navigation`, which go to the toolbar's overflow.
-    pub(super) fn title_bar_global_secondary_actions(&self, context: &HashMap<String, Value>) -> Vec<MenuAction> {
+    pub(super) fn title_bar_global_secondary_actions(&self, context: &dyn crate::contextkey::Context) -> Vec<MenuAction> {
         menu_group_actions(&self.menus, MenuId::TitleBar, context, |group| group != TITLE_BAR_LEADING_GROUP && group != "navigation")
     }
 

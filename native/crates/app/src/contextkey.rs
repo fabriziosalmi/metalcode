@@ -21,6 +21,55 @@ impl Context for HashMap<String, Value> {
     }
 }
 
+/// Layered context lookup: shares the large `config.*` base map via `Arc` without cloning it on every frame (#498).
+#[derive(Clone, Debug, Default)]
+pub struct ContextMap {
+    pub base: Arc<HashMap<String, Value>>,
+    pub overrides: HashMap<String, Value>,
+}
+
+impl ContextMap {
+    pub fn with_base(base: Arc<HashMap<String, Value>>, capacity: usize) -> Self {
+        Self { base, overrides: HashMap::with_capacity(capacity) }
+    }
+
+    pub fn insert(&mut self, key: String, value: Value) -> Option<Value> {
+        self.overrides.insert(key, value)
+    }
+
+    pub fn remove(&mut self, key: &str) -> Option<Value> {
+        self.overrides.remove(key)
+    }
+
+    pub fn get(&self, key: &str) -> Option<&Value> {
+        self.overrides.get(key).or_else(|| self.base.get(key))
+    }
+
+    pub fn extend<I: IntoIterator<Item = (String, Value)>>(&mut self, iter: I) {
+        self.overrides.extend(iter);
+    }
+
+    pub fn to_hash_map(&self) -> HashMap<String, Value> {
+        let mut map = (*self.base).clone();
+        map.extend(self.overrides.iter().map(|(k, v)| (k.clone(), v.clone())));
+        map
+    }
+}
+
+impl Context for ContextMap {
+    fn value(&self, key: &str) -> Option<&Value> {
+        self.get(key)
+    }
+}
+
+impl std::ops::Index<&str> for ContextMap {
+    type Output = Value;
+
+    fn index(&self, key: &str) -> &Self::Output {
+        self.get(key).expect("no entry found for key")
+    }
+}
+
 fn constant(key: &str) -> Option<bool> {
     constant_in(crate::keybindings::OS, key)
 }

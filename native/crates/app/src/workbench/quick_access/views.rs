@@ -133,8 +133,13 @@ impl Workbench {
 
     /// The view's `when`, which `allViewDescriptors` keeps whether or not the user hid the view.
     pub(in crate::workbench) fn view_when_holds(&self, view: &MovableView) -> bool {
+        let context = self.view_context();
+        self.view_when_holds_in(view, &context)
+    }
+
+    pub(in crate::workbench) fn view_when_holds_in(&self, view: &MovableView, context: &dyn crate::contextkey::Context) -> bool {
         match self.tree_views.views.iter().find(|tree_view| tree_view.id == view.id) {
-            Some(tree_view) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)),
+            Some(tree_view) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(context)),
             None if view.id == SCM_REPOSITORIES_VIEW => !self.scm.model.providers.is_empty(),
             None => matches!(view.id, OPEN_EDITORS_VIEW | OUTLINE_VIEW | TIMELINE_VIEW) || self.movable_view_shown(view),
         }

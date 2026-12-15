@@ -435,7 +435,7 @@ impl Workbench {
     /// extensions' `editor/title` items, run with the active editor's resource.
     fn editor_title_actions(&self, bar: Option<&'static str>, window: &Window, cx: &mut Context<Self>) -> Vec<(f64, gpui::AnyElement)> {
         let mut items = self.diff_title_actions(cx);
-        let mut context = self.key_context(window);
+        let mut context = self.key_context_map(window);
         // A notebook's cell editors and a multi diff's file sides keep `editorLangId` in their own scoped context, which
         // the title does not see.
         if self.active_notebook_editor().is_some() || self.editors.active_multi_diff().is_some() {
@@ -485,12 +485,13 @@ impl Workbench {
                 }
                 // layoutActions.ts: the only workbench submenu here, with its `Codicon.gear` icon.
                 crate::menus::Entry::Submenu { submenu: submenu @ crate::menus::MenuId::NotebookEditorLayoutConfigure, .. } => {
-                    let button = self.submenu_button(*submenu, Some(&crate::menus::CommandIcon::Codicon("gear".into())), item.title.clone(), context.clone(), Vec::new(), foreground, cx);
+                    let button = self.submenu_button(*submenu, Some(&crate::menus::CommandIcon::Codicon("gear".into())), item.title.clone(), context.to_hash_map(), Vec::new(), foreground, cx);
                     actions.push((item.order, self.title_action(bar, &actions.len().to_string(), button, cx)));
                 }
                 crate::menus::Entry::Submenu { submenu: submenu @ (crate::menus::MenuId::EditorTitleRun | crate::menus::MenuId::MultiDiffEditorFileListToggle), .. } => {
                     let exclude_primary = *submenu == crate::menus::MenuId::MultiDiffEditorFileListToggle;
-                    if let Some(button) = self.split_button(*submenu, item.title.clone(), exclude_primary, &context, resource.clone(), foreground, cx) {
+                    let owned_context = context.to_hash_map();
+                    if let Some(button) = self.split_button(*submenu, item.title.clone(), exclude_primary, &owned_context, resource.clone(), foreground, cx) {
                         actions.push((item.order, self.title_action(bar, &actions.len().to_string(), button, cx)));
                     }
                 }

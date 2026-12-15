@@ -268,7 +268,7 @@ impl Workbench {
 
     /// viewDescriptorService.ts `getViewContainerBadgeEnablementState`.
     pub(super) fn badges_enabled(&self, container: &str) -> bool {
-        self.view_customizations()[BADGE_STATES][container] != false
+        self.view_customizations_rc()[BADGE_STATES][container] != false
     }
 
     pub(super) fn show_activity_bar_context_menu(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {

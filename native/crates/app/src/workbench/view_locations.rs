@@ -81,20 +81,47 @@ enum Destination {
 }
 
 impl Workbench {
-    /// `views.customizations` with its three maps, as `getStoredViewCustomizationsValue` parses it.
-    pub(super) fn view_customizations(&self) -> Value {
-        let stored: Option<Value> = self.profile_storage.lock().unwrap().get(VIEWS_CUSTOMIZATIONS_KEY).and_then(|stored| serde_json::from_str(stored).ok());
+    /// `views.customizations` with its three maps, cached until the stored JSON string changes (#498).
+    pub(super) fn view_customizations_rc(&self) -> std::rc::Rc<Value> {
+        let storage = self.profile_storage.lock().unwrap();
+        let raw = storage.get(VIEWS_CUSTOMIZATIONS_KEY);
+        if let Some((cached_raw, cached_val)) = self.view_customizations_cache.borrow().as_ref()
+            && cached_raw.as_deref() == raw
+        {
+            return std::rc::Rc::clone(cached_val);
+        }
+        let raw_owned = raw.map(str::to_string);
+        drop(storage);
+        let stored: Option<Value> = raw_owned.as_deref().and_then(|stored| serde_json::from_str(stored).ok());
         let mut customizations = stored.filter(Value::is_object).unwrap_or_else(|| json!({}));
         for key in ["viewContainerLocations", "viewLocations", "viewContainerBadgeEnablementStates"] {
             if !customizations[key].is_object() {
                 customizations[key] = json!({});
             }
         }
-        customizations
+        let val = std::rc::Rc::new(customizations);
+        *self.view_customizations_cache.borrow_mut() = Some((raw_owned, std::rc::Rc::clone(&val)));
+        val
+    }
+
+    /// `views.customizations` with its three maps, as `getStoredViewCustomizationsValue` parses it.
+    pub(super) fn view_customizations(&self) -> Value {
+        (*self.view_customizations_rc()).clone()
     }
 
     pub(super) fn save_view_customizations(&self, customizations: &Value) {
-        self.profile_storage.lock().unwrap().set(VIEWS_CUSTOMIZATIONS_KEY, customizations.to_string());
+        let serialized = customizations.to_string();
+        self.profile_storage.lock().unwrap().set(VIEWS_CUSTOMIZATIONS_KEY, serialized.clone());
+        let mut normalized = customizations.clone();
+        if !normalized.is_object() {
+            normalized = json!({});
+        }
+        for key in ["viewContainerLocations", "viewLocations", "viewContainerBadgeEnablementStates"] {
+            if !normalized[key].is_object() {
+                normalized[key] = json!({});
+            }
+        }
+        *self.view_customizations_cache.borrow_mut() = Some((Some(serialized), std::rc::Rc::new(normalized)));
     }
 
     /// The views with `canMoveView`, in their containers' order: the side bar's, the panel's, then the extensions'
@@ -166,7 +193,7 @@ impl Workbench {
 
     /// `getViewContainerByViewId`: the stored container while it exists, else the default one.
     pub(super) fn view_container(&self, view: &MovableView) -> &'static str {
-        let customizations = self.view_customizations();
+        let customizations = self.view_customizations_rc();
         let Some(stored) = customizations["viewLocations"][view.id].as_str() else { return view.default_container };
         if is_generated_container(stored) {
             return match customizations["viewContainerLocations"][stored].is_u64() {
@@ -196,7 +223,7 @@ impl Workbench {
     }
 
     fn generated_containers(&self) -> Vec<&'static str> {
-        let customizations = self.view_customizations();
+        let customizations = self.view_customizations_rc();
         customizations["viewContainerLocations"].as_object().into_iter().flatten().map(|(id, _)| id.as_str()).filter(|id| is_generated_container(id)).map(static_id).collect()
     }
 
@@ -211,7 +238,7 @@ impl Workbench {
 
     /// `getViewContainerLocation`: the stored location, else the default one.
     pub(super) fn container_location(&self, container: &str) -> Part {
-        match self.view_customizations()["viewContainerLocations"][container].as_u64() {
+        match self.view_customizations_rc()["viewContainerLocations"][container].as_u64() {
             Some(code) => location_of_code(code),
             None if is_generated_container(container) => Part::SideBar,
             None => self.default_container_location(container),
@@ -636,7 +663,7 @@ impl Workbench {
             VARIABLES_VIEW | WATCH_VIEW | CALL_STACK_VIEW | LOADED_SCRIPTS_VIEW | BREAKPOINTS_VIEW | NOTEBOOK_VARIABLES_VIEW => self.debug_views().iter().any(|(id, _)| *id == view.id),
             id => match (self.panel.views.iter().find(|panel_view| panel_view.view_id == id), self.tree_views.views.iter().find(|tree_view| tree_view.id == id)) {
                 (Some(panel_view), _) => (panel_view.visible)(self),
-                (None, Some(tree_view)) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)) && !self.view_hidden(container, id),
+                (None, Some(tree_view)) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.view_context())) && !self.view_hidden(container, id),
                 (None, None) => true,
             },
         }

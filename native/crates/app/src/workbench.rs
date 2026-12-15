@@ -387,6 +387,8 @@ pub struct Workbench {
     pub extension_host_starts: u32,
     /// The start of the host `stop_extension_host` last stopped, whose exit is expected.
     pub(crate) extension_host_stopped: Option<u32>,
+    /// The recent crashes of the window's extension hosts, which limit the automatic restarts.
+    extension_host_crashes: extension_host_restart::CrashTracker,
     /// How `open_window` runs this window's hosts; `None` in a workbench a test builds, whose restart starts no host.
     pub(crate) host_launch: Option<crate::extension_host_start::HostLaunch>,
     /// extensionsProposedApi.ts of this window, for the extensions a host restart scans again.
@@ -597,6 +599,8 @@ pub struct Workbench {
     host_model_release: Option<(std::time::Instant, Task<()>)>,
     /// StorageScope.PROFILE of the current profile, shared with the extension host's MainThreadStorage.
     pub(crate) profile_storage: Arc<Mutex<Storage>>,
+    /// Cached parsed `views.customizations`: `(raw stored JSON, normalized Value)` (#498).
+    pub(crate) view_customizations_cache: std::cell::RefCell<Option<(Option<String>, Rc<Value>)>>,
     /// StorageScope.APPLICATION: the default profile's storage, the same as `profile_storage` in that profile.
     application_storage: Arc<Mutex<Storage>>,
     /// StorageScope.WORKSPACE of the opened folder, shared with the extension host's MainThreadStorage.
@@ -845,6 +849,7 @@ impl Workbench {
             extension_host_debug: Default::default(),
             extension_host_starts: 0,
             extension_host_stopped: None,
+            extension_host_crashes: Default::default(),
             host_launch: None,
             proposed_api: exthost::proposed_api::ProposedApi::unbuilt(),
             proxy_auth: proxy_auth::ProxyAuth::default(),
@@ -1003,6 +1008,7 @@ impl Workbench {
             menubar_focus: Default::default(),
             host_model_release: None,
             profile_storage: Arc::new(Mutex::new(Storage::in_memory())),
+            view_customizations_cache: Default::default(),
             application_storage: Arc::new(Mutex::new(Storage::in_memory())),
             workspace_storage: Arc::new(Mutex::new(Storage::in_memory())),
             user_data_profiles: Default::default(),
@@ -1653,7 +1659,7 @@ impl Workbench {
             actions.push(title_item(actions_bar, "manage", manage, cx));
         }
         // The toolbar's overflow ends it: the editor actions' secondary ones, Customize Layout and the other global groups.
-        let global_overflow = !compact && !self.title_bar_global_secondary_actions(&self.key_context(window)).is_empty();
+        let global_overflow = !compact && !self.title_bar_global_secondary_actions(&self.key_context_map(window)).is_empty();
         if editor_actions && (layout_control_enabled || self.editors.active_index().is_some()) || global_overflow {
             let more = self.editor_title_more_button(foreground, true, cx);
             actions.push(title_item(actions_bar, "more", more, cx));
@@ -2713,7 +2719,7 @@ mod tests {
         cx.run_until_parked();
         let state = |cx: &mut gpui::VisualTestContext| {
             workbench.update_in(cx, |workbench, window, _| {
-                let moves_focus = workbench.key_context(window).get("editorTabMovesFocus").cloned();
+                let moves_focus = workbench.key_context_map(window).get("editorTabMovesFocus").cloned();
                 let editor = workbench.editors.active().unwrap();
                 (editor.document().lines.join("\n"), editor.highlights.len(), workbench.status_bar_focus.is_focused(window), moves_focus)
             })

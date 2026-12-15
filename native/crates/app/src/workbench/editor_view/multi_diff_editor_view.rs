@@ -956,7 +956,7 @@ impl Workbench {
     }
 
     /// The editor title's `navigation` actions whose `when` holds in `context`.
-    pub(super) fn multi_diff_title_actions(&self, context: &HashMap<String, Value>, cx: &mut Context<Self>) -> Vec<(f64, gpui::Stateful<Div>)> {
+    pub(super) fn multi_diff_title_actions(&self, context: &dyn crate::contextkey::Context, cx: &mut Context<Self>) -> Vec<(f64, gpui::Stateful<Div>)> {
         let mut actions = Vec::new();
         for (command, icon, title, order, when) in TITLE_ACTIONS {
             if Expr::deserialize(when).is_some_and(|when| when.evaluate(context)) {

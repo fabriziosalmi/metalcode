@@ -405,8 +405,9 @@ impl Workbench {
 
     /// The root context service's keys an editor's `when` reads: the configuration's, the extensions' and
     /// `isEditContextSupported`. The focus-scoped keys of `key_context` live in scoped services upstream.
-    fn resolver_context(&self) -> std::collections::HashMap<String, Value> {
-        let mut context = self.settings.lock().unwrap().configuration.context_keys();
+    fn resolver_context(&self) -> crate::contextkey::ContextMap {
+        let base = self.settings.lock().unwrap().configuration.context_keys_arc();
+        let mut context = crate::contextkey::ContextMap::with_base(base, self.context_keys.len() + 2);
         context.insert("isEditContextSupported".into(), json!(crate::webview::EDIT_CONTEXT_SUPPORTED));
         // `setContext` writes the same global service, so it overrides a built-in key.
         context.extend(self.context_keys.clone());
