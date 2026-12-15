@@ -816,6 +816,8 @@ pub struct OpenEditor {
     /// cursor.ts `_autoClosedActions`.
     auto_closed: Vec<auto_closing::AutoClosedAction>,
     pub word_wrap: word_wrap::WordWrap,
+    /// `editor.scrollBeyondLastLine` (#420).
+    pub scroll_beyond_last_line: bool,
     /// The text this editor injects between the model's chars (inlay hints, color boxes), by position.
     pub injected_text: Vec<injected_text::InjectedText>,
     /// The `cursorStyle` and `lineNumbers` an extension set with `TextEditor.options` (`codeEditor.updateOptions`),
@@ -862,7 +864,7 @@ impl OpenEditor {
             let model = model.borrow();
             (model.version_id, word_wrap::WordWrap::new(&model.document.lines, model.document.too_large_for_tokenization))
         };
-        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
+        let mut editor = OpenEditor { seen_version, model, preview, sticky: false, model_id, selections: vec![Selection::default()], cursor_changed: false, last_added: 0, leftovers: Vec::new(), past_injections: None, column_select: None, selection_start: None, smart_select: None, cursor_states: Default::default(), highlights: Vec::new(), value_set_replacement: None, selection_anchor: None, folding: FoldingModel::default(), syntax_folding: false, folded_imports: false, folding_stale: false, sticky_model: Default::default(), folding_limit: folding::MAX_FOLDING_REGIONS_FOR_INDENT, folding_limited: None, sticky_outline: None, scroll: Scroll::default(), max_line_width: 0., view_zones: Vec::new(), snippet_session: None, auto_closed: Vec::new(), word_wrap, scroll_beyond_last_line: true, text_decorations: Vec::new(), injected_text: Vec::new(), cursor_style_override: None, line_numbers_override: None, peek_preview: None };
         editor.refresh_highlights();
         editor.refresh_folding_ranges();
         editor

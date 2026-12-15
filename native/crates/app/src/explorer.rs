@@ -649,6 +649,7 @@ impl FileTree {
 
     /// The rows of `rows` on the way from the roots to `path`, then `path`'s own: the siblings on the way are left out
     /// and their folders unread. Enough for the focused row's depth and whether a row follows it one level down.
+    #[cfg(test)]
     pub fn rows_to(&self, path: &Path) -> Vec<Row> {
         self.rows_toward(Some(path), false)
     }

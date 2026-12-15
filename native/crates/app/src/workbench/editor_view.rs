@@ -1789,7 +1789,9 @@ impl Workbench {
         // A reveal waits for the focused editor's layout, not one an unfocused editor drawn before it.
         let reveal = if self.editors.drawn.is_none() { self.editors.reveal_after_layout.take() } else { None };
         let rewrapped = self.configure_word_wrap();
+        let scroll_beyond_last_line = self.editors.active().is_none_or(|editor| self.editor_setting_value(editor, "editor.scrollBeyondLastLine") != json!(false));
         let editor = self.editors.active_mut().expect("laid out only with an editor open");
+        editor.scroll_beyond_last_line = scroll_beyond_last_line;
         if let Some(line) = reveal {
             editor.reveal_range(line, line, VerticalReveal::CenterIfOutsideViewport, viewport);
         }

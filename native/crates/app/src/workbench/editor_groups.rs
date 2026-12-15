@@ -1128,8 +1128,26 @@ impl Workbench {
             true => fill.flex().items_center().justify_center().child(self.drop_into_prompt()),
             false => fill,
         };
+        // Attach `on_drop` directly on the overlay (last child, above the editor scrollbar's BlockMouse hitbox) so
+        // drops on the right/split overlay always fire (#341).
         let overlay = self.drop_overlay(("group-drop-overlay", group as usize).into(), rect, fill).map(|overlay| {
-            div().absolute().left_0().right_0().bottom_0().top(px(title_height)).child(overlay)
+            div()
+                .id(("group-drop-overlay-target", group as usize))
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .top(px(title_height))
+                .on_drop(cx.listener(move |workbench, dragged: &DraggedTab, window, cx| {
+                    let Some(target) = workbench.drop_target_group(group) else { return };
+                    workbench.move_dragged_tab(dragged, target, None, window, cx);
+                }))
+                .on_drop(cx.listener(move |workbench, dragged: &DraggedTerminal, window, cx| workbench.drop_terminal(*dragged, group, window, cx)))
+                .on_drop(cx.listener(move |workbench, paths: &ExternalPaths, window, cx| {
+                    let Some(target) = workbench.drop_target_group(group) else { return };
+                    workbench.drop_external_paths(paths.paths().to_vec(), target, window, cx);
+                }))
+                .child(overlay)
         });
         body.id(("group-drop", group as usize))
             .on_drag_move::<DraggedTab>(cx.listener(move |workbench, event: &DragMoveEvent<DraggedTab>, _, cx| {
