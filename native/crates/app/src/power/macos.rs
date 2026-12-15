@@ -67,20 +67,23 @@ unsafe extern "C" {
     fn notify_register_dispatch(name: *const std::ffi::c_char, token: *mut i32, queue: *const std::ffi::c_void, handler: &block2::DynBlock<dyn Fn(i32)>) -> u32;
     static _dispatch_main_q: std::ffi::c_void;
     static _dispatch_source_type_memorypressure: std::ffi::c_void;
-    #[expect(dead_code, reason = "used by coalesced GCD background timer helper")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by coalesced GCD background timer helper"))]
     static _dispatch_source_type_timer: std::ffi::c_void;
     fn dispatch_source_create(kind: *const std::ffi::c_void, handle: usize, mask: usize, queue: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn dispatch_source_set_event_handler(source: *mut std::ffi::c_void, handler: &block2::DynBlock<dyn Fn()>);
-    #[expect(dead_code, reason = "used by coalesced GCD background timer helper")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by coalesced GCD background timer helper"))]
     fn dispatch_source_set_timer(source: *mut std::ffi::c_void, start: u64, interval: u64, leeway: u64);
     fn dispatch_source_get_data(source: *mut std::ffi::c_void) -> usize;
     fn dispatch_resume(object: *mut std::ffi::c_void);
-    #[expect(dead_code, reason = "used by coalesced GCD background timer helper")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by coalesced GCD background timer helper"))]
     fn dispatch_time(when: u64, delta: i64) -> u64;
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    #[cfg_attr(not(test), expect(dead_code, reason = "APFS Copy-on-Write duplication helper tested in unit tests"))]
     fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
+    #[cfg_attr(not(test), expect(dead_code, reason = "Darwin os_unfair_lock verified by multi-thread unit tests"))]
     fn os_unfair_lock_lock(lock: *mut u32);
+    #[cfg_attr(not(test), expect(dead_code, reason = "Darwin os_unfair_lock verified by multi-thread unit tests"))]
     fn os_unfair_lock_unlock(lock: *mut u32);
 }
 
@@ -252,7 +255,7 @@ pub fn set_thread_qos(qos: super::ThreadQos) {
 
 /// Schedules a coalesced GCD repeating timer on the main queue with explicit hardware wakeup leeway (ms) so macOS
 /// batches wakeups across sessions.
-#[expect(dead_code, reason = "available for coalesced background polling services")]
+#[cfg_attr(not(test), expect(dead_code, reason = "available for coalesced background polling services"))]
 pub fn schedule_coalesced_timer(interval_ms: u64, leeway_ms: u64, on_tick: impl Fn() + 'static) {
     // SAFETY: `_dispatch_source_type_timer` and `_dispatch_main_q` are libSystem statics; the source lives for the
     // app lifetime and libdispatch copies the handler block.
@@ -273,7 +276,7 @@ pub fn schedule_coalesced_timer(interval_ms: u64, leeway_ms: u64, on_tick: impl 
 
 /// Instant Copy-on-Write file duplication on APFS via `clonefile(2)`, falling back to `std::fs::copy` on
 /// cross-volume or non-APFS destinations.
-#[expect(dead_code, reason = "APFS CoW file duplication helper verified by unit tests")]
+#[cfg_attr(not(test), expect(dead_code, reason = "APFS CoW file duplication helper verified by unit tests"))]
 pub fn clonefile_cow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;

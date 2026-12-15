@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use serde_json::{Map, Value, json};
 
@@ -198,12 +198,28 @@ impl Registry {
 
     /// The core settings plus what each extension (id, package.json) contributes, defaults resolved.
     pub fn with_extensions(extensions: &[(&str, &Value)]) -> Registry {
+        let stable = STABLE_QUALITY.load(Ordering::Relaxed);
         if extensions.is_empty() {
             static EMPTY_OSS: LazyLock<Registry> = LazyLock::new(|| Registry::build_with_extensions(false, &[]));
             static EMPTY_STABLE: LazyLock<Registry> = LazyLock::new(|| Registry::build_with_extensions(true, &[]));
-            return if STABLE_QUALITY.load(Ordering::Relaxed) { EMPTY_STABLE.clone() } else { EMPTY_OSS.clone() };
+            return if stable { EMPTY_STABLE.clone() } else { EMPTY_OSS.clone() };
         }
-        Registry::build_with_extensions(STABLE_QUALITY.load(Ordering::Relaxed), extensions)
+        // Multi-window cache: all windows sharing the exact same scanned extension descriptions reuse one
+        // pre-built Registry with shared `Arc<ConfigurationModel>` and `Arc<HashMap<String, Value>>` context keys.
+        static CACHED: LazyLock<Mutex<Option<(bool, Vec<(String, usize)>, Registry)>>> = LazyLock::new(Default::default);
+        let key: Vec<(String, usize)> = extensions.iter().map(|(id, desc)| ((*id).to_owned(), (*desc as *const Value) as usize)).collect();
+        if let Ok(guard) = CACHED.lock()
+            && let Some((cached_stable, cached_key, cached_registry)) = guard.as_ref()
+            && *cached_stable == stable
+            && *cached_key == key
+        {
+            return cached_registry.clone();
+        }
+        let registry = Registry::build_with_extensions(stable, extensions);
+        if let Ok(mut guard) = CACHED.lock() {
+            *guard = Some((stable, key, registry.clone()));
+        }
+        registry
     }
 
     fn build_with_extensions(stable: bool, extensions: &[(&str, &Value)]) -> Registry {
@@ -241,13 +257,11 @@ impl Registry {
         registry.list_folding_range_providers(extensions);
         registry.list_default_formatters(extensions, &[]);
         registry.finish();
-        if extensions.is_empty() {
-            let model = registry.default_model();
-            let mut keys = HashMap::new();
-            crate::configuration::insert_context_keys("config", &model.contents, &mut keys);
-            registry.cached_default_model = Some(Arc::new(model));
-            registry.cached_context_keys = Some(Arc::new(keys));
-        }
+        let model = registry.default_model();
+        let mut keys = HashMap::new();
+        crate::configuration::insert_context_keys("config", &model.contents, &mut keys);
+        registry.cached_default_model = Some(Arc::new(model));
+        registry.cached_context_keys = Some(Arc::new(keys));
         registry
     }
 

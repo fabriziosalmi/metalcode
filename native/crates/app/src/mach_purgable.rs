@@ -3,6 +3,7 @@
 //! at zero CPU/swap cost; when unpressured, pinned reads hit RAM at zero latency.
 
 #[cfg(target_os = "macos")]
+#[cfg_attr(not(test), expect(dead_code, reason = "kernel-evictable Mach VM cache verified by unit tests"))]
 mod imp {
     use std::ffi::c_int;
     use std::io;

@@ -12,7 +12,7 @@ static SHARED_READONLY_BUFFERS: LazyLock<Mutex<HashMap<BufferKey, Weak<str>>>> =
 
 /// Returns a globally interned `Arc<str>` for an immutable/read-only file keyed by `(path, mtime, len)`,
 /// deduplicating identical file contents opened across multiple sessions in the same process.
-#[expect(dead_code, reason = "process-wide read-only buffer interning pool verified by unit tests")]
+#[cfg_attr(not(test), expect(dead_code, reason = "process-wide read-only buffer interning pool verified by unit tests"))]
 pub fn intern_readonly_buffer(path: &Path, mtime: SystemTime, len: u64, content: &str) -> Arc<str> {
     let key = (path.to_path_buf(), mtime, len);
     let mut map = SHARED_READONLY_BUFFERS.lock().unwrap();
@@ -29,13 +29,13 @@ pub fn intern_readonly_buffer(path: &Path, mtime: SystemTime, len: u64, content:
 
 /// An in-RAM LZ4-compressed text buffer (via Apple `libcompression` on macOS) for hibernating inactive tabs or
 /// scrollback slices while retaining sub-millisecond decompression on focus.
-#[expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by unit tests")]
+#[cfg_attr(not(test), expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by unit tests"))]
 pub struct CompressedTextBuffer {
     compressed: Vec<u8>,
     original_len: usize,
 }
 
-#[expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by unit tests")]
+#[cfg_attr(not(test), expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by unit tests"))]
 impl CompressedTextBuffer {
     pub fn compress(text: &str) -> Option<Self> {
         let compressed = crate::power::lz4_compress(text.as_bytes())?;
