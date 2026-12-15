@@ -167,7 +167,8 @@ impl Workbench {
                 load.await;
             }
             let Some(instructions) = instructions else { return 0 };
-            let sources = cx.background_executor().spawn(read_sources(instructions.clone())).await;
+            let instructions_for_sources = instructions.clone();
+            let sources = cx.background_executor().spawn(async move { read_sources(instructions_for_sources) }).await;
             workbench
                 .update(cx, |workbench, cx| {
                     let view = &mut workbench.disassembly_view;
@@ -492,7 +493,7 @@ fn source_path(instruction: &Value) -> Option<PathBuf> {
 }
 
 /// The lines of each source file the instructions name.
-async fn read_sources(instructions: Vec<Value>) -> HashMap<PathBuf, Vec<String>> {
+fn read_sources(instructions: Vec<Value>) -> HashMap<PathBuf, Vec<String>> {
     let mut sources = HashMap::new();
     for path in instructions.iter().filter_map(source_path) {
         if sources.contains_key(&path) {

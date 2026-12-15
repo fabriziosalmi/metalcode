@@ -511,12 +511,23 @@ fn find_update(config: &Config, channel: &str) -> anyhow::Result<Option<Update>>
     parse_feed(&url, status, &body, &config.build)
 }
 
+fn prepare_staging_dir(staging: &std::path::Path) -> std::io::Result<()> {
+    let _ = std::fs::remove_dir_all(staging);
+    std::fs::create_dir_all(staging)
+}
+
+fn read_download_progress(zip: &std::path::Path, headers: &std::path::Path) -> (u64, Option<u64>) {
+    let downloaded = std::fs::metadata(zip).map_or(0, |metadata| metadata.len());
+    let total = content_length(&std::fs::read_to_string(headers).unwrap_or_default());
+    (downloaded, total)
+}
+
 /// Downloads the zip into `<ShipIt>/update` with curl, reporting its progress, then verifies it
 /// (`install::verify_download`); answers the verified bundle. On Windows the setup, checked against the feed's hash.
 async fn download_and_verify(this: &WeakEntity<UpdateService>, update: &Update, config: &Config, cx: &mut AsyncApp) -> anyhow::Result<PathBuf> {
     let staging = config.staging.clone();
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(&staging)?;
+    let staging_init = staging.clone();
+    cx.background_spawn(async move { prepare_staging_dir(&staging_init) }).await?;
     let name = if cfg!(windows) { format!("{}Setup-{}.exe", crate::product::name_short(), update.version) } else { "update.zip".to_owned() };
     let (zip, headers) = (staging.join(name), staging.join("headers"));
     let mut command = Command::new(CURL);
@@ -527,8 +538,8 @@ async fn download_and_verify(this: &WeakEntity<UpdateService>, update: &Update, 
         if let Some(status) = curl.try_wait()? {
             break status;
         }
-        let downloaded = std::fs::metadata(&zip).map_or(0, |metadata| metadata.len());
-        let total = content_length(&std::fs::read_to_string(&headers).unwrap_or_default());
+        let (zip_path, headers_path) = (zip.clone(), headers.clone());
+        let (downloaded, total) = cx.background_spawn(async move { read_download_progress(&zip_path, &headers_path) }).await;
         if !this.update(cx, |this, cx| this.set_progress(downloaded, total, cx))? {
             let _ = curl.kill();
             bail!("The download was cancelled");

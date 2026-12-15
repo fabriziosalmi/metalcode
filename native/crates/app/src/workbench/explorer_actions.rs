@@ -1589,6 +1589,11 @@ async fn prompt(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindowContext, 
     }
 }
 
+fn read_dir_names_lower(dir: &Path) -> Result<std::collections::HashSet<String>, String> {
+    let entries = std::fs::read_dir(dir).map_err(|error| error.to_string())?;
+    Ok(entries.flatten().map(|child| child.file_name().to_string_lossy().to_lowercase()).collect())
+}
+
 /// `ExternalFileImport.importResources`: a dropped item missing on disk is counted, one whose name `target` already
 /// has (in any case, the disk is not PathCaseSensitive) asks to replace it, and the rest copy in as one undoable
 /// edit. A single dropped file opens pinned with `explorer.autoOpenDroppedFile`.
@@ -1597,7 +1602,10 @@ async fn import_resources(workbench: &WeakEntity<Workbench>, cx: &mut AsyncWindo
     let (target, target_resource, provider_names) = target;
     let target_names: std::collections::HashSet<String> = match provider_names {
         Some(names) => names.iter().map(|name| name.to_lowercase()).collect(),
-        None => std::fs::read_dir(target).map_err(|error| error.to_string())?.flatten().map(|child| child.file_name().to_string_lossy().to_lowercase()).collect(),
+        None => {
+            let dir = target.to_path_buf();
+            cx.background_executor().spawn(async move { read_dir_names_lower(&dir) }).await?
+        }
     };
     let mut inaccessible = 0;
     let mut imported = Vec::new();

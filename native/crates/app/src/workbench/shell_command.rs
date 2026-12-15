@@ -101,9 +101,14 @@ async fn install_shell_command(link: &ShellCommandLink, cx: &mut AsyncWindowCont
     Ok(true)
 }
 
+fn remove_shell_link(source: &Path) -> std::io::Result<()> {
+    std::fs::remove_file(source)
+}
+
 /// `uninstallShellCommand`; `Ok(false)` when the user cancelled the privileges prompt.
 async fn uninstall_shell_command(link: &ShellCommandLink, cx: &mut AsyncWindowContext) -> Result<bool, String> {
-    match std::fs::remove_file(&link.source) {
+    let source = link.source.clone();
+    match cx.background_executor().spawn(async move { remove_shell_link(&source) }).await {
         Ok(()) => Ok(true),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(true),
         Err(error) if cfg!(target_os = "macos") && error.kind() == ErrorKind::PermissionDenied => {
