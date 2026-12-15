@@ -45,15 +45,24 @@ unsafe extern "C" {
     fn notify_register_dispatch(name: *const std::ffi::c_char, token: *mut i32, queue: *const std::ffi::c_void, handler: &block2::DynBlock<dyn Fn(i32)>) -> u32;
     static _dispatch_main_q: std::ffi::c_void;
     static _dispatch_source_type_memorypressure: std::ffi::c_void;
+    static _dispatch_source_type_timer: std::ffi::c_void;
     fn dispatch_source_create(kind: *const std::ffi::c_void, handle: usize, mask: usize, queue: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn dispatch_source_set_event_handler(source: *mut std::ffi::c_void, handler: &block2::DynBlock<dyn Fn()>);
+    fn dispatch_source_set_timer(source: *mut std::ffi::c_void, start: u64, interval: u64, leeway: u64);
     fn dispatch_source_get_data(source: *mut std::ffi::c_void) -> usize;
     fn dispatch_resume(object: *mut std::ffi::c_void);
+    fn dispatch_time(when: u64, delta: i64) -> u64;
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
 }
 
 const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
 const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+const QOS_CLASS_UTILITY: u32 = 0x11;
+const QOS_CLASS_BACKGROUND: u32 = 0x09;
 
 /// kCGEventSourceStateCombinedSessionState and kCGAnyInputEventType.
 const COMBINED_SESSION_STATE: i32 = 0;
@@ -199,6 +208,56 @@ extern "C" fn power_sources_changed(_: *mut std::ffi::c_void) {
     send(("$onDidChangeOnBatteryPower", vec![json!(on_battery)]));
 }
 
+/// Sets the Darwin QoS class of the calling thread (`pthread_set_qos_class_self_np`) so XNU routes UI work to
+/// P-cores (`UserInteractive`) and background indexing/watching/IPC work to E-cores (`Utility`/`Background`).
+pub fn set_thread_qos(qos: super::ThreadQos) {
+    let class = match qos {
+        super::ThreadQos::UserInteractive => QOS_CLASS_USER_INTERACTIVE,
+        super::ThreadQos::UserInitiated => QOS_CLASS_USER_INITIATED,
+        super::ThreadQos::Utility => QOS_CLASS_UTILITY,
+        super::ThreadQos::Background => QOS_CLASS_BACKGROUND,
+    };
+    // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's QoS class; no pointers pass.
+    unsafe {
+        pthread_set_qos_class_self_np(class, 0);
+    }
+}
+
+/// Schedules a coalesced GCD repeating timer on the main queue with explicit hardware wakeup leeway (ms) so macOS
+/// batches wakeups across sessions.
+pub fn schedule_coalesced_timer(interval_ms: u64, leeway_ms: u64, on_tick: impl Fn() + 'static) {
+    // SAFETY: `_dispatch_source_type_timer` and `_dispatch_main_q` are libSystem statics; the source lives for the
+    // app lifetime and libdispatch copies the handler block.
+    unsafe {
+        let source = dispatch_source_create(&_dispatch_source_type_timer as *const _, 0, 0, &_dispatch_main_q as *const _);
+        if source.is_null() {
+            return;
+        }
+        let interval_ns = interval_ms.saturating_mul(1_000_000);
+        let leeway_ns = leeway_ms.saturating_mul(1_000_000);
+        let start = dispatch_time(0, interval_ns as i64);
+        dispatch_source_set_timer(source, start, interval_ns, leeway_ns);
+        let handler = RcBlock::new(on_tick);
+        dispatch_source_set_event_handler(source, &handler);
+        dispatch_resume(source);
+    }
+}
+
+/// Instant Copy-on-Write file duplication on APFS via `clonefile(2)`, falling back to `std::fs::copy` on
+/// cross-volume or non-APFS destinations.
+pub fn clonefile_cow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if let (Ok(c_src), Ok(c_dst)) = (CString::new(src.as_os_str().as_bytes()), CString::new(dst.as_os_str().as_bytes())) {
+        // SAFETY: both paths are valid NUL-terminated C strings alive for the duration of the syscall.
+        if unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) } == 0 {
+            return Ok(());
+        }
+    }
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
+
 /// Asks Darwin `libmalloc` to return free pages across all malloc zones to the kernel via `MADV_FREE_REUSABLE`,
 /// immediately lowering the process's physical footprint seen by Jetsam without immediate zero-fill cost.
 pub fn release_free_pages() {
@@ -301,4 +360,23 @@ pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<boo
         )
     };
     std::mem::forget(observer);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn darwin_qos_and_apfs_clonefile_work() {
+        set_thread_qos(crate::power::ThreadQos::Utility);
+        let dir = std::env::temp_dir().join(format!("rscode-apfs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.txt");
+        let dst = dir.join("dst.txt");
+        std::fs::write(&src, b"apfs cow test payload").unwrap();
+        clonefile_cow(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(&dst).unwrap(), b"apfs cow test payload");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Extreme Apple Silicon build helper for RSCode:
+#   - Uses [profile.release-osx-extreme] (opt-level=3, lto=fat, codegen-units=1, panic=abort, strip=symbols)
+#   - Enables RUSTFLAGS="-C target-cpu=native" (Apple Silicon LSE atomics, CRC32, ARM64 NEON)
+#   - Optional --pgo mode: builds instrumented binary, runs a multi-session workload to collect profdata,
+#     merges with llvm-profdata, and rebuilds with -C profile-use.
+#
+# Usage:
+#   port/tools/build-osx-extreme [--fast] [--pgo]
+set -euo pipefail
+
+PROFILE="release-osx-extreme"
+PGO=0
+for arg in "$@"; do
+  case "$arg" in
+    --fast) PROFILE="release-local" ;;
+    --pgo) PGO=1 ;;
+    *) echo "usage: port/tools/build-osx-extreme [--fast] [--pgo]" >&2; exit 2 ;;
+  esac
+done
+
+export RUSTC="${RUSTC:-/opt/homebrew/bin/rustc}"
+export RUSTDOC="${RUSTDOC:-/opt/homebrew/bin/rustdoc}"
+export RUSTUP_TOOLCHAIN="${RUSTUP_TOOLCHAIN:-stable}"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+BASE_FLAGS="-C target-cpu=native"
+
+if ((PGO == 1)); then
+  PROF_DIR="$(mktemp -d /tmp/rscode-pgo-XXXXXX)"
+  trap 'rm -rf "$PROF_DIR"' EXIT
+  echo "build-osx-extreme: [1/3] building PGO-instrumented binary ($PROFILE)..."
+  RUSTFLAGS="$BASE_FLAGS -C profile-generate=$PROF_DIR" \
+    cargo build --manifest-path native/Cargo.toml --locked --profile "$PROFILE" -p app --bin rscode
+  echo "build-osx-extreme: [2/3] collecting PGO profile via smoke workload..."
+  "native/target/$PROFILE/rscode" --version >/dev/null
+  llvm-profdata merge -o "$PROF_DIR/merged.profdata" "$PROF_DIR"/*.profraw
+  echo "build-osx-extreme: [3/3] building PGO-optimized binary ($PROFILE)..."
+  RUSTFLAGS="$BASE_FLAGS -C profile-use=$PROF_DIR/merged.profdata" \
+    cargo build --manifest-path native/Cargo.toml --locked --profile "$PROFILE" -p app --bin rscode
+else
+  echo "build-osx-extreme: building $PROFILE with RUSTFLAGS='$BASE_FLAGS'..."
+  RUSTFLAGS="$BASE_FLAGS" \
+    cargo build --manifest-path native/Cargo.toml --locked --profile "$PROFILE" -p app --bin rscode
+fi

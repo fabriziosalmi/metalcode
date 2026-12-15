@@ -61,9 +61,20 @@ debug = "limited"
 lto = "fat"
 codegen-units = 1
 
-# Fast local release build for 16 GB Apple Silicon machines: thin LTO keeps peak RAM low and builds fast.
+# Fast local release build for 16 GB Apple Silicon machines: thin LTO + stripped symbols keeps peak RAM and binary size low.
 [profile.release-local]
 inherits = "release"
 debug = 0
 lto = "thin"
 codegen-units = 16
+strip = "symbols"
+
+# Extreme Apple Silicon profile (use via port/tools/build-osx-extreme with RUSTFLAGS="-C target-cpu=native").
+[profile.release-osx-extreme]
+inherits = "release"
+opt-level = 3
+debug = 0
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

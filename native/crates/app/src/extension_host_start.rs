@@ -103,6 +103,7 @@ impl Workbench {
         std::thread::Builder::new()
             .name("exthost-session".into())
             .spawn(move || {
+                crate::power::set_thread_qos(crate::power::ThreadQos::Utility);
                 let runs_tests = window_state.development.as_ref().is_some_and(|development| development.tests_path.is_some());
                 if let Err(error) = run_extension_host(window_state, main_thread, request_sender, replies, inbox, &status, &window_closed) {
                     if runs_tests {

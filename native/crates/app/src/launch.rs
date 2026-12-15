@@ -102,6 +102,7 @@ pub fn listen(socket: &Path) -> Option<UnboundedReceiver<Launch>> {
     std::thread::Builder::new()
         .name("launch".into())
         .spawn(move || {
+            crate::power::set_thread_qos(crate::power::ThreadQos::Background);
             loop {
                 #[cfg(unix)]
                 let accepted = listener.accept().map(|(stream, _)| stream);

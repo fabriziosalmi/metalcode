@@ -17,7 +17,15 @@ pub use linux::{animations_disabled, on_battery_power, system_idle_time, thermal
 #[cfg(target_os = "macos")]
 use macos::{Assertion, create_assertion, release_assertion, screen_locked};
 #[cfg(target_os = "macos")]
-pub use macos::{on_battery_power, release_free_pages, set_process_background_throttle, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
+pub use macos::{clonefile_cow, on_battery_power, release_free_pages, schedule_coalesced_timer, set_process_background_throttle, set_thread_qos, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadQos {
+    UserInteractive,
+    UserInitiated,
+    Utility,
+    Background,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {
@@ -27,6 +35,15 @@ pub enum MemoryPressure {
 
 #[cfg(not(target_os = "macos"))]
 pub fn release_free_pages() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_thread_qos(_qos: ThreadQos) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn clonefile_cow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    std::fs::copy(src, dst)?;
+    Ok(())
+}
 
 #[cfg(not(target_os = "macos"))]
 pub fn watch_memory_pressure(_events: futures::channel::mpsc::UnboundedSender<MemoryPressure>) {}

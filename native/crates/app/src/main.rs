@@ -328,6 +328,7 @@ fn main() -> anyhow::Result<()> {
     application.on_open_urls(move |opened| drop(url_sender.unbounded_send(opened)));
     let no_cli_paths = positional.is_empty() && parsed.strings("folder-uri").is_empty();
     application.run(move |cx: &mut App| {
+        power::set_thread_qos(power::ThreadQos::UserInteractive);
         perf::mark("code/mainAppReady");
         workbench::accessibility::watch_assistive_apps(cx);
         {

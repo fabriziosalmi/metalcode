@@ -39,7 +39,8 @@ impl PlatformDispatcher for AppleDispatcher {
             }
             Priority::High => DispatchQueueGlobalPriority::High,
             Priority::Medium => DispatchQueueGlobalPriority::Default,
-            Priority::Low => DispatchQueueGlobalPriority::Low,
+            // Confine Low-priority background work (indexing, git status, cleanup) to Apple Silicon E-cores.
+            Priority::Low => DispatchQueueGlobalPriority::Background,
         };
 
         unsafe {
@@ -57,9 +58,14 @@ impl PlatformDispatcher for AppleDispatcher {
 
     fn dispatch_after(&self, duration: Duration, runnable: RunnableVariant) {
         let context = runnable.into_raw().as_ptr() as *mut c_void;
-        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
-            DispatchQueueGlobalPriority::High,
-        ));
+        // Route coarse timers (>= 100 ms: blink, idle polls, debounce, autosave) to Low/Utility QoS so XNU
+        // coalesces wakeups on E-cores instead of waking P-cores at High priority.
+        let priority = if duration >= Duration::from_millis(100) {
+            DispatchQueueGlobalPriority::Low
+        } else {
+            DispatchQueueGlobalPriority::Default
+        };
+        let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(priority));
         let when = DispatchTime::NOW.time(duration.as_nanos() as i64);
         unsafe {
             DispatchQueue::exec_after_f(when, &queue, context, trampoline);
