@@ -54,7 +54,7 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/metered_connection.rs` | Network.framework path monitor; `INetworkCostManager` through COM | The monitor is never released. It copies the handler block. The cost manager and its event sink live on their own STA thread, which runs their message loop. |
 | `app/src/policy/macos.rs` | CFPreferences, FSEvents | CF objects are released once. The callback box is leaked for the life of the app. |
 | `app/src/policy/windows.rs` | `RegNotifyChangeKeyValue` on the policy keys | The keys and events stay open for the watcher thread, which lives as long as the app. |
-| `app/src/power/macos.rs` | IOKit power, notifications, `notify_register_dispatch`, GCD memory pressure, `malloc_zone_pressure_relief`, `NSWindow` occlusion | Copy-rule objects go into owning wrappers. Blocks are copied by the centers and libdispatch. The GPUI `NSView` handle lives on the main thread. |
+| `app/src/power/macos.rs` | IOKit power, notifications, `notify_register_dispatch`, GCD memory pressure, `malloc_zone_pressure_relief`, `NSWindow` occlusion, `setpriority` (`PRIO_DARWIN_BG`) | Copy-rule objects go into owning wrappers. Blocks are copied by the centers and libdispatch. The GPUI `NSView` handle lives on the main thread. `setpriority` takes a live child PID. |
 | `app/src/power/windows.rs` | Power requests, idle and battery queries, the input desktop, `SystemParametersInfoW`, a hidden window for power and session events | The request and desktop handles are closed once. Each query writes a struct with its size set or one BOOL. The window and its thread live as long as the app. |
 | `app/src/ps.rs` | Toolhelp process snapshot, `OpenProcess`, `NtQueryInformationProcess`, memory and CPU times | Each handle is closed once. Entry structs have their size set. The command line is read from a buffer of the length the first call asked for. |
 | `app/src/shell_env.rs` | `pre_exec` with `setsid` | Only async-signal-safe calls between fork and exec. |
@@ -76,6 +76,7 @@ Every file of `native/crates` that has `unsafe` code, with what it calls and the
 | `app/src/workbench/terminal_quick_fix.rs` | libc `kill` | The pid is a field of digits from `lsof`, never 0 or negative (`capture_pid`). |
 | `exthost/src/main_thread_secret_state/windows.rs` | Credential Manager | Credentials that the system allocates are freed once with `CredFree`. |
 | `exthost/src/pipe.rs` | Named pipes with overlapped I/O | A buffer and its `OVERLAPPED` outlive the operation: the function returns only after the operation ends. |
+| `exthost/src/shm.rs` | POSIX `shm_open`, `ftruncate`, `mmap`, `munmap`, `shm_unlink`, `madvise` | Segment sized before `mmap`, unmapped and unlinked once on `Drop`; ring offsets stay within mapped capacity. |
 | `exthost/src/request/macos.rs` | NSURLSession, CFNetwork proxies and PAC, GSS | Copy-rule objects are released once. The PAC callback writes into a slot that outlives its run loop. |
 | `exthost/src/request/windows.rs` | WinHTTP proxy settings | Strings that WinHTTP allocates are freed once. |
 

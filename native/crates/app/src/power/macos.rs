@@ -240,6 +240,34 @@ pub fn watch_memory_pressure(events: UnboundedSender<super::MemoryPressure>) {
     }
 }
 
+/// Sets or clears macOS kernel background throttling (`PRIO_DARWIN_BG`) on `pid` and all descendant child
+/// processes (e.g. Bun extension host + spawned Language Servers) so occluded sessions consume minimal CPU/I/O
+/// while staying alive and 100% VS Code compatible.
+pub fn set_process_background_throttle(pid: u32, background: bool) {
+    if pid == 0 {
+        return;
+    }
+    let prio = if background { libc::PRIO_DARWIN_BG } else { 0 };
+    let mut pids = vec![pid];
+    if let Ok(tree) = crate::ps::list_processes(pid, 0.0) {
+        fn collect(node: &crate::ps::ProcessItem, out: &mut Vec<u32>) {
+            for child in &node.children {
+                if child.pid > 0 {
+                    out.push(child.pid);
+                }
+                collect(child, out);
+            }
+        }
+        collect(&tree, &mut pids);
+    }
+    for target in pids {
+        // SAFETY: `PRIO_DARWIN_PROCESS` with a non-zero live child PID only adjusts that process's Darwin scheduling/I/O tier.
+        unsafe {
+            libc::setpriority(libc::PRIO_DARWIN_PROCESS, target, prio);
+        }
+    }
+}
+
 /// Subscribes to `NSWindowDidChangeOcclusionStateNotification` for `window` and reports `true` whenever the window is
 /// completely occluded (covered, minimized, or on another macOS Space).
 pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<bool>) {

@@ -132,9 +132,16 @@ impl Workbench {
                 if line == EXITED_LINE || (handshake_done && line.starts_with(FAILED_PREFIX)) {
                     let _ = workbench.update_in(cx, |workbench, window, cx| workbench.extension_host_exited(start, window, cx));
                 }
-                if line.starts_with(HANDSHAKE_PREFIX) {
+                if let Some(pid_str) = line.strip_prefix(HANDSHAKE_PREFIX) {
                     handshake_done = true;
+                    let pid = pid_str.trim().parse::<u32>().ok();
                     let _ = workbench.update(cx, |workbench, _| {
+                        workbench.exthost_pid = pid;
+                        if workbench.window_occluded
+                            && let Some(pid) = pid
+                        {
+                            crate::power::set_process_background_throttle(pid, true);
+                        }
                         workbench.host.installed_extensions_registered = true;
                         workbench.store_custom_editors_memento();
                     });

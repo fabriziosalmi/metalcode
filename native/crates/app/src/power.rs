@@ -17,7 +17,7 @@ pub use linux::{animations_disabled, on_battery_power, system_idle_time, thermal
 #[cfg(target_os = "macos")]
 use macos::{Assertion, create_assertion, release_assertion, screen_locked};
 #[cfg(target_os = "macos")]
-pub use macos::{on_battery_power, release_free_pages, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
+pub use macos::{on_battery_power, release_free_pages, set_process_background_throttle, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {
@@ -33,6 +33,9 @@ pub fn watch_memory_pressure(_events: futures::channel::mpsc::UnboundedSender<Me
 
 #[cfg(not(target_os = "macos"))]
 pub fn watch_window_occlusion(_window: &gpui::Window, _events: futures::channel::mpsc::UnboundedSender<bool>) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn set_process_background_throttle(_pid: u32, _background: bool) {}
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

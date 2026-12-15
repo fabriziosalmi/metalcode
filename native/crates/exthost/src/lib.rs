@@ -23,6 +23,8 @@ pub mod scan;
 pub mod main_thread;
 pub mod session;
 pub mod settings_file_system;
+#[cfg(unix)]
+pub mod shm;
 pub mod sign;
 pub mod stores;
 pub mod utc;
@@ -89,7 +91,8 @@ impl Runtime {
     fn runtime_args(self) -> &'static [&'static str] {
         match self {
             // Node 22.10+ resolves require() of ESM-only packages through "module-sync" (git needs file-type); Bun 1.4.5 only with the flag.
-            Runtime::Bun => &["--conditions=module-sync"],
+            // `--smol` enables Bun's low-memory JSC GC profile for multi-session 16 GB macOS hosts.
+            Runtime::Bun => &["--smol", "--conditions=module-sync"],
             Runtime::Node => &[],
         }
     }
@@ -223,8 +226,23 @@ impl ExtensionHost {
             .env("VSCODE_EXTHOST_IPC_HOOK", &socket_path)
             .env("VSCODE_HANDLES_UNCAUGHT_ERRORS", "true")
             // Bun uploads crash reports to bun.report unless DO_NOT_TRACK is set; the port sends nothing.
-            .env("DO_NOT_TRACK", "1")
-            .envs(options.extra_env);
+            .env("DO_NOT_TRACK", "1");
+        if options.runtime == Runtime::Bun {
+            // Tune JavaScriptCore for multi-session 16 GB hosts: disable the RAM-heavy FTL JIT tier
+            // (keeping Baseline + DFG JIT) and apply soft generational GC ceilings unless overridden.
+            for (key, default_val) in [
+                ("BUN_JSC_useFTLJIT", "0"),
+                ("BUN_JSC_gcMaxHeapSize", "134217728"),
+                ("BUN_JSC_mediumHeapSize", "33554432"),
+                ("BUN_JSC_largeHeapSize", "67108864"),
+                ("BUN_JSC_maxPerThreadStackUsage", "1048576"),
+            ] {
+                if std::env::var_os(key).is_none() {
+                    command.env(key, default_val);
+                }
+            }
+        }
+        command.envs(options.extra_env);
         hide_console(&mut command);
         let child = command.spawn()?;
 
