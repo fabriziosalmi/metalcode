@@ -644,25 +644,32 @@ impl FileTree {
 
     /// A folder changed on disk is read again (`entries`), so a redraw shows the folder as it is now.
     pub fn rows(&self) -> Vec<Row> {
-        self.rows_toward(None)
+        self.rows_toward(None, false)
     }
 
     /// The rows of `rows` on the way from the roots to `path`, then `path`'s own: the siblings on the way are left out
     /// and their folders unread. Enough for the focused row's depth and whether a row follows it one level down.
     pub fn rows_to(&self, path: &Path) -> Vec<Row> {
-        self.rows_toward(Some(path))
+        self.rows_toward(Some(path), false)
     }
 
-    fn rows_toward(&self, toward: Option<&Path>) -> Vec<Row> {
+    /// Like `rows_to`, but reuses already-populated `entries_cache` and `children_cache` without running `stat`/`read_dir`
+    /// syscalls on every frame inside `key_context` (#359).
+    pub fn rows_to_cached(&self, path: &Path) -> Vec<Row> {
+        self.rows_toward(Some(path), true)
+    }
+
+    fn rows_toward(&self, toward: Option<&Path>, reuse_cache: bool) -> Vec<Row> {
         let mut rows = Vec::new();
         if !self.shows_roots() {
             let folder = &self.workspace.folders[0];
             // explorerViewer.ts `getChildren`: a single folder that fails to resolve shows a file item of its own resource.
-            if self.root_error(folder.fs_path()).is_some() {
+            let root_cached = reuse_cache && self.entries_cache.borrow().contains_key(folder.fs_path());
+            if !root_cached && self.root_error(folder.fs_path()).is_some() {
                 rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: false, has_nests: false, expanded: false, is_new: false, compressed: Vec::new() });
                 return rows;
             }
-            self.push_children(folder.fs_path(), 1, toward, &mut rows);
+            self.push_children(folder.fs_path(), 1, toward, reuse_cache, &mut rows);
             return rows;
         }
         for folder in &self.workspace.folders {
@@ -672,15 +679,16 @@ impl FileTree {
             let expanded = self.expanded.contains(folder.fs_path());
             rows.push(Row { path: folder.fs_path().to_path_buf(), name: folder.name.clone(), depth: 1, is_dir: true, has_nests: false, expanded, is_new: false, compressed: Vec::new() });
             if expanded && toward.is_none_or(|path| path.starts_with(folder.fs_path())) {
-                self.push_children(folder.fs_path(), 2, toward, &mut rows);
+                self.push_children(folder.fs_path(), 2, toward, reuse_cache, &mut rows);
             }
         }
         rows
     }
 
-    fn push_children(&self, folder: &Path, depth: usize, toward: Option<&Path>, rows: &mut Vec<Row>) {
+    fn push_children(&self, folder: &Path, depth: usize, toward: Option<&Path>, reuse_cache: bool, rows: &mut Vec<Row>) {
         let compact = self.compact_folders();
-        for entry in self.entries(folder).iter() {
+        let folder_entries = if reuse_cache { self.entries_cached(folder) } else { self.entries(folder) };
+        for entry in folder_entries.iter() {
             // Toward a path: the items on its way, all of its own, and the file it is nested under.
             if let Some(toward) = toward
                 && folder != toward
@@ -699,7 +707,7 @@ impl FileTree {
             }
             let has_nests = !nested.is_empty();
             let compressed = match is_dir && compact {
-                true => self.compress(&path, &name),
+                true => self.compress(&path, &name, reuse_cache),
                 false => Vec::new(),
             };
             let (path, name) = compressed.last().cloned().unwrap_or((path, name));
@@ -709,7 +717,7 @@ impl FileTree {
             };
             rows.push(Row { path: path.clone(), name, depth, is_dir, has_nests, expanded, is_new: false, compressed });
             if expanded && is_dir && toward.is_none_or(|toward| toward.starts_with(&path)) {
-                self.push_children(&path, depth + 1, toward, rows);
+                self.push_children(&path, depth + 1, toward, reuse_cache, rows);
             }
             if expanded && has_nests {
                 rows.extend(nested.into_iter().filter(|child| !self.is_filtered_out(&child.path)).map(|Child { path, name, .. }| Row { path, name, depth: depth + 1, is_dir: false, has_nests: false, expanded: false, is_new: false, compressed: Vec::new() }));
@@ -720,14 +728,14 @@ impl FileTree {
     /// compressedObjectTreeModel.ts `compress` with `ExplorerCompressionDelegate`: a folder whose children are loaded
     /// (it is expanded) and are one folder takes that folder onto its row, and so on down. Children count unfiltered,
     /// so an excluded `.DS_Store` or a new item keeps them apart. Answers the row's folders, empty for a plain row.
-    fn compress(&self, folder: &Path, name: &str) -> Vec<(PathBuf, String)> {
+    fn compress(&self, folder: &Path, name: &str, reuse_cache: bool) -> Vec<(PathBuf, String)> {
         let mut elements = vec![(folder.to_path_buf(), name.to_string())];
         loop {
             let last = &elements[elements.len() - 1].0;
             if !self.expanded.contains(last) || self.new_item.as_ref().is_some_and(|item| item.parent == *last) {
                 break;
             }
-            let mut children = self.compress_children(last);
+            let mut children = if reuse_cache { self.compress_children_cached(last) } else { self.compress_children(last) };
             if children.len() != 1 || !children[0].is_dir {
                 break;
             }
@@ -747,6 +755,27 @@ impl FileTree {
     /// A folder is read again when its mtime changes; one changed in the last 2 s, on every call, as the file system's
     /// mtime granularity may hide a second change (git's racy entries). A sub-second mtime (APFS keeps nanoseconds)
     /// shows a fine granularity, so there 100 ms is enough. `modified` order reads every file's mtime.
+    /// Returns cached entries without touching disk when already populated; falls back to `entries` on miss (#359).
+    fn entries_cached(&self, folder: &Path) -> Arc<Vec<Entry>> {
+        if self.provider_resource(folder).is_none()
+            && self.new_item.as_ref().is_none_or(|item| item.parent != folder)
+            && let Some((_, entries)) = self.entries_cache.borrow().get(folder)
+        {
+            return entries.clone();
+        }
+        self.entries(folder)
+    }
+
+    /// Returns cached compress children without touching disk when already populated; falls back on miss (#359).
+    fn compress_children_cached(&self, folder: &Path) -> Vec<Child> {
+        if self.provider_resource(folder).is_none()
+            && let Some((_, children)) = self.children_cache.borrow().get(folder)
+        {
+            return children.clone();
+        }
+        self.compress_children(folder)
+    }
+
     fn entries(&self, folder: &Path) -> Arc<Vec<Entry>> {
         let sorter = self.file_sorter();
         if self.provider_resource(folder).is_some() {

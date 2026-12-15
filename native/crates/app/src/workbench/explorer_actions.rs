@@ -360,8 +360,8 @@ impl Workbench {
         context.insert("listSupportsMultiselect".into(), json!(true));
         context.insert("listHasSelectionOrFocus".into(), json!(tree.focused.is_some() || !tree.selected.is_empty()));
         context.insert("listDoubleSelection".into(), json!(tree.selected.len() == 2));
-        // Every `key_context` reads these keys, a few per frame: only the rows on the way to the focused one are listed.
-        let rows = tree.focused.as_ref().map(|focused| tree.rows_to(focused)).unwrap_or_default();
+        // Every `key_context` reads these keys, a few per frame: reuse cached rows to avoid per-frame stat/read_dir (#359).
+        let rows = tree.focused.as_ref().map(|focused| tree.rows_to_cached(focused)).unwrap_or_default();
         let focused_index = tree.focused.as_ref().and_then(|focused| rows.iter().position(|row| row.path == *focused));
         if let Some(index) = focused_index {
             let row = &rows[index];
