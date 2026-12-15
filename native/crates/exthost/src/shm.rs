@@ -30,6 +30,11 @@ const PROT_WRITE: c_int = 0x2;
 const MAP_SHARED: c_int = 0x1;
 const MAP_FAILED: *mut c_void = !0usize as *mut c_void;
 
+#[cfg(target_os = "macos")]
+const _SC_PAGESIZE: c_int = 29;
+#[cfg(target_os = "linux")]
+const _SC_PAGESIZE: c_int = 30;
+
 unsafe extern "C" {
     fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
     fn shm_unlink(name: *const c_char) -> c_int;
@@ -37,8 +42,21 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn mmap(addr: *mut c_void, len: usize, prot: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
+    fn sysconf(name: c_int) -> isize;
     #[cfg(target_os = "macos")]
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
+}
+
+/// Returns the host's native VM page size (16,384 bytes on Apple Silicon macOS) so `mmap`/`madvise`
+/// allocations never suffer internal fragmentation from a hardcoded 4 KiB assumption.
+pub fn native_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` reads a constant kernel page size; no pointers pass.
+    let size = unsafe { sysconf(_SC_PAGESIZE) };
+    if size > 0 { size as usize } else { 16 * 1024 }
+}
+
+fn align_up(value: usize, align: usize) -> usize {
+    (value + align - 1) & !(align - 1)
 }
 
 #[repr(C, align(64))]
@@ -64,7 +82,10 @@ impl ShmRingBuffer {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "capacity must be > 0"));
         }
         let c_name = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in shm name"))?;
-        let total_len = HEADER_SIZE.checked_add(capacity).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "capacity overflow"))?;
+        let page = native_page_size();
+        let data_offset = page.max(HEADER_SIZE);
+        let aligned_capacity = align_up(capacity, page);
+        let total_len = data_offset.checked_add(aligned_capacity).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "capacity overflow"))?;
         // SAFETY: `c_name` is a valid NUL-terminated POSIX shm name; O_CREAT | O_EXCL | O_RDWR with 0o600 creates a private segment.
         let fd = unsafe {
             let _ = shm_unlink(c_name.as_ptr());
@@ -95,13 +116,13 @@ impl ShmRingBuffer {
                 return Err(err);
             }
         };
-        let ring = Self { name: c_name, ptr, total_len, capacity, owner: true };
+        let ring = Self { name: c_name, ptr, total_len, capacity: aligned_capacity, owner: true };
         ring.header().write_pos.store(0, Ordering::Release);
         ring.header().read_pos.store(0, Ordering::Release);
         // SAFETY: we are the exclusive creator before any peer maps this segment; header lies within the mapped region.
         unsafe {
             let header = ring.ptr.as_ptr().cast::<RingHeader>();
-            (*header).capacity = capacity as u64;
+            (*header).capacity = aligned_capacity as u64;
         }
         Ok(ring)
     }
@@ -109,7 +130,10 @@ impl ShmRingBuffer {
     /// Opens an existing shared-memory ring buffer created by a peer process.
     pub fn open(name: &str, capacity: usize) -> io::Result<Self> {
         let c_name = CString::new(name).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in shm name"))?;
-        let total_len = HEADER_SIZE.checked_add(capacity).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "capacity overflow"))?;
+        let page = native_page_size();
+        let data_offset = page.max(HEADER_SIZE);
+        let aligned_capacity = align_up(capacity, page);
+        let total_len = data_offset.checked_add(aligned_capacity).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "capacity overflow"))?;
         // SAFETY: `c_name` is a valid NUL-terminated POSIX shm name.
         let fd = unsafe { shm_open(c_name.as_ptr(), O_RDWR, 0o600u32) };
         if fd < 0 {
@@ -119,7 +143,7 @@ impl ShmRingBuffer {
         // SAFETY: `fd` is closed once mapped.
         unsafe { close(fd) };
         let ptr = mapped?;
-        Ok(Self { name: c_name, ptr, total_len, capacity, owner: false })
+        Ok(Self { name: c_name, ptr, total_len, capacity: aligned_capacity, owner: false })
     }
 
     fn header(&self) -> &RingHeader {
@@ -128,8 +152,9 @@ impl ShmRingBuffer {
     }
 
     fn data_ptr(&self) -> *mut u8 {
-        // SAFETY: `HEADER_SIZE <= self.total_len`, so offset stays within the mapping.
-        unsafe { self.ptr.as_ptr().add(HEADER_SIZE) }
+        let data_offset = native_page_size().max(HEADER_SIZE);
+        // SAFETY: `data_offset <= self.total_len`, so offset stays page-aligned within the mapping.
+        unsafe { self.ptr.as_ptr().add(data_offset) }
     }
 
     /// Writes a length-prefixed payload into the ring buffer without heap allocation. Returns `false` if full.

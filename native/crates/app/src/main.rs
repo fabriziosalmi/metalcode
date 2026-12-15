@@ -89,6 +89,7 @@ mod notifications;
 mod output;
 mod perf;
 mod power;
+mod shared_buffers;
 // The process explorer (milestone 19 handoff) is its first caller; until then only its tests build it.
 mod ps;
 mod product;
@@ -578,6 +579,8 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
     let file_icons = settings_file_icons(&extensions, &settings)?;
     let color_themes = theme::color_themes(&extensions)?;
     let settings = Arc::new(Mutex::new(settings));
+    // Reclaim transient serde_json/settings/theme allocations immediately via MADV_FREE_REUSABLE.
+    power::release_free_pages();
     let keybindings_file = profile.current.keybindings_resource.clone();
 
     // Same size as the reference capture in port/tools/ref-screenshot, so pixel diffs line up.

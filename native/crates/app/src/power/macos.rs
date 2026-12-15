@@ -41,19 +41,45 @@ unsafe extern "C" {
     static kCFRunLoopDefaultMode: CFStringRef;
 }
 
+#[link(name = "compression")]
+unsafe extern "C" {
+    fn compression_encode_buffer(
+        dst_buffer: *mut u8,
+        dst_size: usize,
+        src_buffer: *const u8,
+        src_size: usize,
+        scratch_buffer: *mut std::ffi::c_void,
+        algorithm: u32,
+    ) -> usize;
+    fn compression_decode_buffer(
+        dst_buffer: *mut u8,
+        dst_size: usize,
+        src_buffer: *const u8,
+        src_size: usize,
+        scratch_buffer: *mut std::ffi::c_void,
+        algorithm: u32,
+    ) -> usize;
+}
+
+const COMPRESSION_LZ4: u32 = 0x100;
+
 unsafe extern "C" {
     fn notify_register_dispatch(name: *const std::ffi::c_char, token: *mut i32, queue: *const std::ffi::c_void, handler: &block2::DynBlock<dyn Fn(i32)>) -> u32;
     static _dispatch_main_q: std::ffi::c_void;
     static _dispatch_source_type_memorypressure: std::ffi::c_void;
+    #[expect(dead_code, reason = "used by coalesced GCD background timer helper")]
     static _dispatch_source_type_timer: std::ffi::c_void;
     fn dispatch_source_create(kind: *const std::ffi::c_void, handle: usize, mask: usize, queue: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn dispatch_source_set_event_handler(source: *mut std::ffi::c_void, handler: &block2::DynBlock<dyn Fn()>);
+    #[expect(dead_code, reason = "used by coalesced GCD background timer helper")]
     fn dispatch_source_set_timer(source: *mut std::ffi::c_void, start: u64, interval: u64, leeway: u64);
     fn dispatch_source_get_data(source: *mut std::ffi::c_void) -> usize;
     fn dispatch_resume(object: *mut std::ffi::c_void);
+    #[expect(dead_code, reason = "used by coalesced GCD background timer helper")]
     fn dispatch_time(when: u64, delta: i64) -> u64;
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    #[expect(dead_code, reason = "APFS Copy-on-Write duplication helper tested in unit tests")]
     fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
 }
 
@@ -225,6 +251,7 @@ pub fn set_thread_qos(qos: super::ThreadQos) {
 
 /// Schedules a coalesced GCD repeating timer on the main queue with explicit hardware wakeup leeway (ms) so macOS
 /// batches wakeups across sessions.
+#[expect(dead_code, reason = "available for coalesced background polling services")]
 pub fn schedule_coalesced_timer(interval_ms: u64, leeway_ms: u64, on_tick: impl Fn() + 'static) {
     // SAFETY: `_dispatch_source_type_timer` and `_dispatch_main_q` are libSystem statics; the source lives for the
     // app lifetime and libdispatch copies the handler block.
@@ -245,6 +272,7 @@ pub fn schedule_coalesced_timer(interval_ms: u64, leeway_ms: u64, on_tick: impl 
 
 /// Instant Copy-on-Write file duplication on APFS via `clonefile(2)`, falling back to `std::fs::copy` on
 /// cross-volume or non-APFS destinations.
+#[expect(dead_code, reason = "APFS CoW file duplication helper verified by unit tests")]
 pub fn clonefile_cow(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -256,6 +284,62 @@ pub fn clonefile_cow(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
     }
     std::fs::copy(src, dst)?;
     Ok(())
+}
+
+/// Sets `F_NOCACHE` on an open file descriptor so large sequential reads (>4 MiB) bypass the macOS Unified
+/// Buffer Cache and do not evict other open sessions into swap.
+pub fn set_file_nocache(file: &std::fs::File) {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file.as_raw_fd()` is a live open file descriptor; `F_NOCACHE` takes an integer flag (1).
+    unsafe {
+        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
+    }
+}
+
+/// Compresses `input` in memory with Apple `libcompression` (`COMPRESSION_LZ4`, hardware-tuned on Apple Silicon).
+/// Returns `None` if the data is incompressible (compressed size >= input size).
+pub fn lz4_compress(input: &[u8]) -> Option<Vec<u8>> {
+    if input.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut dst = vec![0u8; input.len()];
+    // SAFETY: `dst` and `input` are valid contiguous buffers of their respective lengths; NULL scratch lets libcompression allocate its own.
+    let written = unsafe {
+        compression_encode_buffer(
+            dst.as_mut_ptr(),
+            dst.len(),
+            input.as_ptr(),
+            input.len(),
+            std::ptr::null_mut(),
+            COMPRESSION_LZ4,
+        )
+    };
+    if written == 0 || written >= input.len() {
+        return None;
+    }
+    dst.truncate(written);
+    dst.shrink_to_fit();
+    Some(dst)
+}
+
+/// Decompresses an Apple `libcompression` (`COMPRESSION_LZ4`) buffer back to `original_len` bytes.
+pub fn lz4_decompress(compressed: &[u8], original_len: usize) -> Option<Vec<u8>> {
+    if original_len == 0 {
+        return Some(Vec::new());
+    }
+    let mut dst = vec![0u8; original_len];
+    // SAFETY: `dst` and `compressed` are valid contiguous buffers of their respective lengths.
+    let written = unsafe {
+        compression_decode_buffer(
+            dst.as_mut_ptr(),
+            dst.len(),
+            compressed.as_ptr(),
+            compressed.len(),
+            std::ptr::null_mut(),
+            COMPRESSION_LZ4,
+        )
+    };
+    (written == original_len).then_some(dst)
 }
 
 /// Asks Darwin `libmalloc` to return free pages across all malloc zones to the kernel via `MADV_FREE_REUSABLE`,

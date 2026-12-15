@@ -176,6 +176,16 @@ impl Workbench {
         Ok(buf)
     }
 
+    /// Reads a large file (>4 MiB) with `F_NOCACHE` on macOS so sequential reads do not pollute the Unified Buffer Cache.
+    fn read_large_nocache(path: &Path, expected_len: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        crate::power::set_file_nocache(&file);
+        let mut buf = Vec::with_capacity(expected_len);
+        file.read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
     /// A model of a disk provider's resource (`on_disk`), its stat kept for the save conflict check.
     pub(super) fn read_document(&mut self, scheme: &str, path: &Path) -> std::io::Result<TextDocument> {
         files::unc::check_unc_access(path)?;
@@ -195,7 +205,11 @@ impl Workbench {
                 return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "File seems to be binary"));
             }
         }
-        let bytes = std::fs::read(path)?;
+        let bytes = if metadata.len() > 4 * 1024 * 1024 {
+            Self::read_large_nocache(path, metadata.len() as usize)?
+        } else {
+            std::fs::read(path)?
+        };
         if let Some(stat) = stat(path) {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
         }
