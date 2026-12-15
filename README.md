@@ -1,28 +1,75 @@
 <p align="center">
-  <img src="port/assets/icon.png" alt="" width="128" height="128">
+  <img src="port/AppIcon.icon/Assets/metalcode.png" alt="MetalCode" width="128" height="128">
 </p>
 
-<h1 align="center">RSCode</h1>
+<h1 align="center">MetalCode</h1>
 
 <p align="center">
-  Visual Studio Code, rebuilt in Rust
+  Apple Silicon tuned native build of RSCode (Visual Studio Code 1.150.0 rebuilt in Rust on GPUI)
 </p>
 
 <p align="center">
-  <a href="https://github.com/rokartur/rscode/releases/latest"><b>Download</b></a>
+  <a href="#apple-silicon-multi-session-benchmark">Multi-Session Benchmark</a>
   &nbsp;·&nbsp;
-  <a href="#benchmark">Benchmark</a>
+  <a href="#benchmark">Single-Session Benchmark</a>
   &nbsp;·&nbsp;
   <a href="#coverage">Coverage</a>
   &nbsp;·&nbsp;
-  <a href="#translation">Translation</a>
-  &nbsp;·&nbsp;
-  <a href="#build">Build</a>
+  <a href="#macos-build-and-sync">macOS Build &amp; Sync</a>
 </p>
 
 ![RSCode with the VS Code source open, dark theme](port/assets/screenshot.png)
 
-VS Code 1.150.0 rebuilt as a native app in Rust on [GPUI](https://www.gpui.rs). The workbench, editor and services are Rust; extensions run unchanged in VS Code's own extension host, on Bun. Same look, keyboard, mouse, settings and extension API, checked part by part against the upstream source. Not a fork: this repository holds the port only, and VS Code is a plain checkout of its release tag that the build reads and never edits.
+MetalCode is a macOS Apple Silicon focused fork of [RSCode](https://github.com/rokartur/rscode), which rebuilds VS Code 1.150.0 as a native Rust app on [GPUI](https://www.gpui.rs) with VS Code's unmodified extension host running on Bun. This build adds single-process multi-window IPC, Cold Session Freeze with real Metal IOSurface reclamation, Apple Silicon P/E-core QoS routing, Bun extension host tuning, a native Mission Control Welcome page, a VS Code extension sync tool, and a 6-session macOS footprint benchmark harness.
+
+## Apple Silicon Multi-Session Benchmark
+
+Measured across 6 simultaneous real repositories (`UglyFeed`, `agssh`, `aidlp`, `ai-dependency-guard`, `ai-security`, `private-repo`) on a 16 GB Apple M4 Pro MacBook using `SESSIONS=6 port/tools/bench` (`footprint -p <pid> --swapped` and `proc_pid_rusage` `RUSAGE_INFO_V6`, full history in [port/results/macos-sessions-history.jsonl](port/results/macos-sessions-history.jsonl)):
+
+| Metric | Baseline (Sprint 0) | MetalCode Extreme (Sprint 12) | Delta |
+|---|---:|---:|---:|
+| Total physical footprint (6 sessions) | 1191.2 MiB | **356.0 MiB** | **-70.1%** |
+| Marginal footprint per session (mean / median) | 197.5 MiB | **31.4 / 31.0 MiB** | **-84.1%** |
+| Total RSS (6 sessions) | 1734.4 MiB | **430.5 MiB** | **-75.2%** |
+| Swap used | 157.2 MiB | **0.0 MiB** | **-100%** |
+| Idle CPU (15 s settle) | 4.20 % | **0.96 %** | **-77.1%** |
+| E-core / P-core instruction split in idle | n/a | **89.6 % E-core / 10.4 % P-core** | E-core bound |
+| Active processes (6 open windows) | 13 | **2** (`main` + 1 `bun`) | **-84.6%** |
+| Packaged `.app` bundle / main binary | 347 MB / 77 MB | **326 MB / 54 MB** | **-21 MB / -23 MB** |
+
+Key Apple Silicon optimizations included in this branch:
+
+- **Single-process multi-window IPC**: short Unix domain socket handoff keeps all open workspaces in one process sharing `MTLDevice`, `MTLLibrary`, pipeline states, glyph `MetalAtlas`, `WKProcessPool`, and cached extension tables (`color_themes`, `default_keybindings`, `command_palette::menu`, `config::Registry`).
+- **Cold Session Freeze with Never-Freeze guards**: unfocused background windows without dirty editors, active terminals, or debug sessions release their Bun extension host, shrink `CAMetalLayer` drawables to `1x1` with a synchronous front-buffer flush, and reclaim `MALLOC_SMALL` pages via `malloc_zone_pressure_relief` (`MADV_FREE_REUSABLE`), thawing transparently on focus.
+- **GPU and TileCache discipline**: `maximumDrawableCount = 2`, `TileCache` capped at `16 MiB` (eliminating `49 MiB` of unmapped graphics pages), `MTLPurgeableState::Volatile` instance buffers, `framebufferOnly = true`, tight `autoreleasepool` scopes, and adaptive ProMotion frame pacing.
+- **Darwin kernel and CPU tuning**: `pthread_set_qos_class_self_np` P/E-core separation, `os_unfair_lock`, `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`, Mach VM `VM_FLAGS_PURGABLE` cache, ARMv8 hardware CRC32C, Apple `libcompression` LZ4, `F_NOCACHE` for reads over 4 MiB, APFS `clonefile`, and bounded PTY channels.
+- **Extension Host optimization**: minified `bootstrap-exthost.js` without inline sourcemaps, Bun `--smol` and `BUN_JSC_useFTLJIT=0`, post-startup `Bun.gc(true)`, and `PRIO_DARWIN_BG` background throttling.
+- **MetalCode UX and tooling**: dedicated titanium `<M>` AppIcon, Mission Control Welcome page with live runtime pills and installed tool cards, and `port/tools/sync-vscode-extensions` for APFS CoW mirroring of `~/.vscode/extensions` into `~/.metalcode/extensions`.
+
+## macOS Build and Sync
+
+```sh
+# 1. Build minified extension host bundle
+bun port/tools/build-exthost
+
+# 2. Build Apple Silicon extreme binary (fat LTO, codegen-units=1, target-cpu=native)
+RUSTFLAGS="-C target-cpu=native" LIBGHOSTTY_VT_SYS_CPU=native \
+  cargo build --manifest-path native/Cargo.toml --locked --profile release-osx-extreme -p app --bin rscode
+
+# 3. Package, sign, and install /Applications/MetalCode.app + ~/.local/bin/metalcode
+PROFILE=release-osx-extreme bun port/tools/package-app
+port/tools/deploy-macos-fleet --local
+
+# 4. Sync installed VS Code extensions into ~/.metalcode/extensions (APFS CoW)
+port/tools/sync-vscode-extensions --all
+
+# 5. Run the 6-session macOS footprint benchmark and update the Desktop HTML report
+SESSIONS=6 RSCODE_FREEZE_DELAY_MS=2000 port/tools/bench
+```
+
+## Upstream RSCode Overview
+
+VS Code 1.150.0 rebuilt as a native app in Rust on [GPUI](https://www.gpui.rs). The workbench, editor and services are Rust; extensions run unchanged in VS Code's own extension host, on Bun. Same look, keyboard, mouse, settings and extension API, checked part by part against the upstream source. Not a fork of VS Code itself: this repository holds the port only, and VS Code is a plain checkout of its release tag that the build reads and never edits.
 
 Extensions come from Open VSX, and more VS Code galleries can be added as stores.
 
