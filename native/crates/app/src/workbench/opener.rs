@@ -123,6 +123,11 @@ impl Workbench {
 
     /// mainThreadWindow.ts: `hostService.onDidChangeFocus` reaches `ExtHostWindow.$onDidChangeWindowFocus`.
     pub fn watch_window_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Sync initial activation state so windows spawned while another app holds focus still schedule Cold Freeze.
+        self.window_active = window.is_window_active();
+        if !self.window_active {
+            self.schedule_cold_freeze(window, cx);
+        }
         // The title bar, the shell and the activity bar draw the inactive look.
         cx.observe_window_activation(window, |workbench, window, cx| {
             let active = window.is_window_active();

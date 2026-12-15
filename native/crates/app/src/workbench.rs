@@ -1755,7 +1755,7 @@ impl Workbench {
 
     /// Schedules a one-shot Cold Session Freeze timer after `RSCODE_FREEZE_DELAY_MS` or `RSCODE_COLD_FREEZE_SECS`
     /// (default 180 s) whenever a window becomes unfocused or occluded (disabled in `cfg!(test)`).
-    fn schedule_cold_freeze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn schedule_cold_freeze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if cfg!(test) || !self.can_freeze_session() {
             return;
         }
@@ -1774,8 +1774,13 @@ impl Workbench {
         self.cold_freeze_timer = Some(cx.spawn_in(window, async move |workbench, cx| {
             cx.background_executor().timer(delay).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
-                if (!workbench.window_active || workbench.window_occluded) && workbench.can_freeze_session() {
-                    workbench.freeze_session(window, cx);
+                if !workbench.window_active || workbench.window_occluded {
+                    if workbench.can_freeze_session() {
+                        workbench.freeze_session(window, cx);
+                    } else if !workbench.session_frozen {
+                        // Guard transiently busy (e.g. startup/task); schedule one-shot retry while still unfocused.
+                        workbench.schedule_cold_freeze(window, cx);
+                    }
                 }
             });
         }));

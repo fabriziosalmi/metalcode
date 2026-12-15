@@ -67,7 +67,6 @@ unsafe extern "C" {
     fn notify_register_dispatch(name: *const std::ffi::c_char, token: *mut i32, queue: *const std::ffi::c_void, handler: &block2::DynBlock<dyn Fn(i32)>) -> u32;
     static _dispatch_main_q: std::ffi::c_void;
     static _dispatch_source_type_memorypressure: std::ffi::c_void;
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by coalesced GCD background timer helper"))]
     static _dispatch_source_type_timer: std::ffi::c_void;
     fn dispatch_source_create(kind: *const std::ffi::c_void, handle: usize, mask: usize, queue: *const std::ffi::c_void) -> *mut std::ffi::c_void;
     fn dispatch_source_set_event_handler(source: *mut std::ffi::c_void, handler: &block2::DynBlock<dyn Fn()>);
@@ -517,6 +516,22 @@ pub fn set_window_metal_surfaces_frozen(window: &gpui::Window, frozen: bool) {
             if is_metal {
                 let _: () = objc2::msg_send![layer, setDrawableSize: target_size];
                 if frozen {
+                    // Present one 1x1 drawable so CoreAnimation immediately replaces the pinned ~12 MiB Retina
+                    // front-buffer IOSurface with a 1x1 (16 KiB) surface instead of holding both drawables alive.
+                    let device: *mut objc2::runtime::AnyObject = objc2::msg_send![layer, device];
+                    let drawable: *mut objc2::runtime::AnyObject = objc2::msg_send![layer, nextDrawable];
+                    if !device.is_null() && !drawable.is_null() {
+                        let queue: *mut objc2::runtime::AnyObject = objc2::msg_send![device, newCommandQueue];
+                        if !queue.is_null() {
+                            let cmd: *mut objc2::runtime::AnyObject = objc2::msg_send![queue, commandBuffer];
+                            if !cmd.is_null() {
+                                let _: () = objc2::msg_send![cmd, presentDrawable: drawable];
+                                let _: () = objc2::msg_send![cmd, commit];
+                                let _: () = objc2::msg_send![cmd, waitUntilCompleted];
+                            }
+                            let _: () = objc2::msg_send![queue, release];
+                        }
+                    }
                     let _: () = objc2::msg_send![layer, setContents: nil];
                 }
             }
