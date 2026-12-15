@@ -331,13 +331,44 @@ impl Workbench {
         self.editors.diffs.insert(id, input);
     }
 
-    /// diffEditorViewZones.ts: the zones align both sides' lines, so either side's scroll is the other's too.
+    /// diffEditorViewZones.ts: the zones align both sides' lines, so vertical scroll stays shared while horizontal
+    /// scroll syncs independently of each side's own horizontal clamp (#477).
     fn sync_diff_scroll(&mut self, input: &mut DiffInput) {
+        let original_vp = input.original_editor.as_ref().map(|editor| self.code_editor_viewport(editor.model_id)).unwrap_or(self.editors.viewport);
+        let modified_vp = input.modified_editor.as_ref().map(|editor| self.code_editor_viewport(editor.model_id)).unwrap_or(self.editors.viewport);
         let (Some(original), Some(modified)) = (input.original_editor.as_mut(), self.editors.diff_modified_mut(&mut input.modified_editor, &input.modified)) else { return };
-        let scroll = if original.scroll != input.synced_scroll { original.scroll } else { modified.scroll };
-        original.scroll = scroll;
-        modified.scroll = scroll;
-        input.synced_scroll = scroll;
+
+        let top = if original.scroll.top != input.synced_original_scroll.top {
+            original.scroll.top
+        } else if modified.scroll.top != input.synced_modified_scroll.top {
+            modified.scroll.top
+        } else {
+            original.scroll.top
+        };
+        original.scroll.top = top;
+        modified.scroll.top = top;
+
+        let target_left = if original.scroll.left != input.synced_original_scroll.left {
+            Some(original.scroll.left)
+        } else if modified.scroll.left != input.synced_modified_scroll.left {
+            Some(modified.scroll.left)
+        } else {
+            None
+        };
+        if let Some(left) = target_left {
+            let clamp_left = |editor: &OpenEditor, viewport: crate::editor::Viewport| {
+                if viewport.width > 0. {
+                    left.trunc().min(editor.scroll_width(viewport).trunc() - viewport.width.trunc()).max(0.)
+                } else {
+                    left
+                }
+            };
+            original.scroll.left = clamp_left(original, original_vp);
+            modified.scroll.left = clamp_left(modified, modified_vp);
+        }
+
+        input.synced_original_scroll = original.scroll;
+        input.synced_modified_scroll = modified.scroll;
     }
 
     /// diffEditorOptions.ts `renderSideBySide` with `useInlineViewWhenSpaceIsLimited` below the 900px breakpoint.

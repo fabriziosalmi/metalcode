@@ -64,8 +64,10 @@ pub struct DiffInput {
     /// Side by side, the original editor's diff zones and unchanged region placeholders as placed in it.
     pub placed_original_zones: Vec<(u32, DiffZone)>,
     pub placed_original_unchanged: Vec<(u32, usize)>,
-    /// The scroll both side editors had after the last sync: the side that differs from it scrolled.
-    pub synced_scroll: crate::editor::Scroll,
+    /// The scroll each side editor had after the last sync: a side whose clamped horizontal scroll did not move
+    /// since the last sync does not snap the other side back (#477).
+    pub synced_original_scroll: crate::editor::Scroll,
+    pub synced_modified_scroll: crate::editor::Scroll,
     /// The custom editor showing the diff in place of the text diff editor (customEditors.ts `createDiffEditorInput`).
     pub custom: Option<CustomDiff>,
     /// A diff widget a view embeds with fixed options (testResultsOutput.ts `diffEditorOptions`), not a diff editor.
@@ -89,7 +91,7 @@ pub struct ComputedDiff {
 
 impl DiffInput {
     pub fn new(original: Side, modified: Side, label: Option<String>) -> Self {
-        DiffInput { original, modified, label, diff: None, inline_now: false, zones: Vec::new(), placed_zones: Vec::new(), unchanged: Vec::new(), unchanged_key: None, placed_unchanged: Vec::new(), unchanged_cursors: Vec::new(), unchanged_drag: None, symbols: Vec::new(), symbols_version: None, modified_editor: None, original_editor: None, original_focused: false, placed_original_zones: Vec::new(), placed_original_unchanged: Vec::new(), synced_scroll: crate::editor::Scroll::default(), custom: None, embedded: false }
+        DiffInput { original, modified, label, diff: None, inline_now: false, zones: Vec::new(), placed_zones: Vec::new(), unchanged: Vec::new(), unchanged_key: None, placed_unchanged: Vec::new(), unchanged_cursors: Vec::new(), unchanged_drag: None, symbols: Vec::new(), symbols_version: None, modified_editor: None, original_editor: None, original_focused: false, placed_original_zones: Vec::new(), placed_original_unchanged: Vec::new(), synced_original_scroll: crate::editor::Scroll::default(), synced_modified_scroll: crate::editor::Scroll::default(), custom: None, embedded: false }
     }
 
     /// `computeLabels` name: the preferred label, else `original ↔ modified`; customEditorDiffInput.ts `getName`
