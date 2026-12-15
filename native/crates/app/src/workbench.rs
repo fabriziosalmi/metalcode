@@ -1745,9 +1745,12 @@ impl Workbench {
     /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
     /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
     /// empty here, or `nameLong` when it is empty, with the title decorations.
-    /// Never-Freeze Guard: protects active terminals, active debug sessions, and unsaved dirty editors.
-    fn can_freeze_session(&self) -> bool {
+    /// Never-Freeze Guard: protects active terminals, active debug sessions, unsaved dirty editors,
+    /// live extension webviews (e.g. Claude Code), and single-window sessions (never freeze the sole window).
+    fn can_freeze_session(&self, cx: &Context<Self>) -> bool {
         !self.session_frozen
+            && cx.windows().len() > 1
+            && self.webview_panels.panels.is_empty()
             && self.terminal_view.instances.is_empty()
             && self.debug.sessions.is_empty()
             && !self.editors.all_editors().any(|e| e.is_dirty())
@@ -1756,7 +1759,7 @@ impl Workbench {
     /// Schedules a one-shot Cold Session Freeze timer after `RSCODE_FREEZE_DELAY_MS` or `RSCODE_COLD_FREEZE_SECS`
     /// (default 180 s) whenever a window becomes unfocused or occluded (disabled in `cfg!(test)`).
     pub(super) fn schedule_cold_freeze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if cfg!(test) || !self.can_freeze_session() {
+        if cfg!(test) || !self.can_freeze_session(cx) {
             return;
         }
         let delay = if let Ok(ms) = std::env::var("RSCODE_FREEZE_DELAY_MS").and_then(|v| v.parse::<u64>().map_err(|_| std::env::VarError::NotPresent)) {
@@ -1775,9 +1778,9 @@ impl Workbench {
             cx.background_executor().timer(delay).await;
             let _ = workbench.update_in(cx, |workbench, window, cx| {
                 if !workbench.window_active || workbench.window_occluded {
-                    if workbench.can_freeze_session() {
+                    if workbench.can_freeze_session(cx) {
                         workbench.freeze_session(window, cx);
-                    } else if !workbench.session_frozen {
+                    } else if !workbench.session_frozen && cx.windows().len() > 1 && workbench.webview_panels.panels.is_empty() {
                         // Guard transiently busy (e.g. startup/task); schedule one-shot retry while still unfocused.
                         workbench.schedule_cold_freeze(window, cx);
                     }
@@ -1801,7 +1804,9 @@ impl Workbench {
                 crate::power::set_process_background_throttle(pid, false);
             }
         } else {
-            if let Some(pid) = self.exthost_pid {
+            if self.webview_panels.panels.is_empty()
+                && let Some(pid) = self.exthost_pid
+            {
                 crate::power::set_process_background_throttle(pid, true);
             }
             self.schedule_cold_freeze(window, cx);
@@ -1816,18 +1821,23 @@ impl Workbench {
         }
         self.window_occluded = occluded;
         if occluded {
-            if let Some(pid) = self.exthost_pid {
+            if self.webview_panels.panels.is_empty()
+                && let Some(pid) = self.exthost_pid
+            {
                 crate::power::set_process_background_throttle(pid, true);
             }
             *self.cursor_blink.borrow_mut() = Default::default();
             crate::power::release_free_pages();
             self.schedule_cold_freeze(window, cx);
         } else {
-            if self.window_active {
+            // Always thaw whenever a frozen window becomes visible again (even before regaining key focus)
+            // so GPUI chrome (sidebar/editor) never stays blank behind an unfocused window or webview.
+            if self.session_frozen {
                 self.cold_freeze_timer = None;
-                if self.session_frozen {
-                    self.thaw_session(window, cx);
-                } else if let Some(pid) = self.exthost_pid {
+                self.thaw_session(window, cx);
+            } else if self.window_active {
+                self.cold_freeze_timer = None;
+                if let Some(pid) = self.exthost_pid {
                     crate::power::set_process_background_throttle(pid, false);
                 }
             }
@@ -1840,7 +1850,7 @@ impl Workbench {
     /// clears explorer caches, stops this window's Bun Extension Host, shrinks its Metal IOSurface drawables to 1x1,
     /// and relieves free Darwin malloc pages via `malloc_zone_pressure_relief`.
     pub(crate) fn freeze_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_freeze_session() {
+        if !self.can_freeze_session(cx) {
             return;
         }
         let open_paths: Vec<String> = self.editors.all_editors().map(|e| e.document().path.display().to_string()).collect();

@@ -533,6 +533,8 @@ pub fn set_window_metal_surfaces_frozen(window: &gpui::Window, frozen: bool) {
                         }
                     }
                     let _: () = objc2::msg_send![layer, setContents: nil];
+                } else {
+                    let _: () = objc2::msg_send![layer, setNeedsDisplay];
                 }
             }
         };
@@ -546,6 +548,9 @@ pub fn set_window_metal_surfaces_frozen(window: &gpui::Window, frozen: bool) {
                     apply(sub);
                 }
             }
+        }
+        if !frozen {
+            let _: () = objc2::msg_send![ns_view, setNeedsDisplay: true];
         }
     }
 }
