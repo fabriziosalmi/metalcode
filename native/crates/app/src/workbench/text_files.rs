@@ -167,9 +167,34 @@ impl Workbench {
         language.filter(|id| self.languages.is_registered(id))
     }
 
+    /// Reads up to `max_bytes` from `path` for fast binary detection before loading a whole file into RAM (#532).
+    fn read_prefix(path: &Path, max_bytes: usize) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        let file = std::fs::File::open(path)?;
+        let mut buf = Vec::with_capacity(max_bytes);
+        file.take(max_bytes as u64).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
     /// A model of a disk provider's resource (`on_disk`), its stat kept for the save conflict check.
     pub(super) fn read_document(&mut self, scheme: &str, path: &Path) -> std::io::Result<TextDocument> {
         files::unc::check_unc_access(path)?;
+        let metadata = std::fs::metadata(path)?;
+        let limit_mb = {
+            let settings = self.settings.lock().unwrap();
+            let overrides = Overrides { resource: Some(path), ..Overrides::default() };
+            settings.get_value(Some("workbench.editorLargeFileConfirmation"), &overrides).and_then(|value| value.as_f64()).unwrap_or(1024.)
+        };
+        if metadata.len() as f64 > limit_mb * 1024. * 1024. {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("File is too large to open ({} bytes)", metadata.len())));
+        }
+        // Guard against loading multi-megabyte binary archives into a TextDocument (#532).
+        if metadata.len() > 5 * 1024 * 1024 {
+            let prefix = Self::read_prefix(path, 512)?;
+            if encoding::detect(&prefix).seems_binary {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "File seems to be binary"));
+            }
+        }
         let bytes = std::fs::read(path)?;
         if let Some(stat) = stat(path) {
             self.text_files.stats.insert((scheme.to_string(), path.to_path_buf()), stat);
@@ -189,11 +214,26 @@ impl Workbench {
         if files::unc::check_unc_access(path).is_err() {
             return empty(OpenError::Failed);
         }
-        if let Ok(metadata) = std::fs::metadata(path)
-            && !unlimited
-            && metadata.len() as f64 > limit_mb * 1024. * 1024.
-        {
-            return empty(OpenError::TooLarge(metadata.len()));
+        let file_len = match std::fs::metadata(path) {
+            Ok(metadata) => {
+                if !unlimited && metadata.len() as f64 > limit_mb * 1024. * 1024. {
+                    return empty(OpenError::TooLarge(metadata.len()));
+                }
+                Some(metadata.len())
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(OpenError::NotFound),
+            Err(_) => None,
+        };
+        // Check the first 512 bytes for binary before reading the entire file into RAM (#532).
+        if !as_text {
+            match Self::read_prefix(path, 512) {
+                Ok(prefix) if encoding::detect(&prefix).seems_binary => {
+                    return empty(OpenError::Binary(file_len.unwrap_or(prefix.len() as u64)));
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return empty(OpenError::NotFound),
+                Err(_) => return empty(OpenError::Failed),
+            }
         }
         let bytes = match std::fs::read(path) {
             Ok(bytes) => bytes,
