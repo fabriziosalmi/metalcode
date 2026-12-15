@@ -14,7 +14,7 @@
 // Or via port/tools/bench:
 //   SESSIONS=6 FOLDERS="repo1:repo2:..." port/tools/bench
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
 	evaluateMultiSession,
@@ -23,6 +23,7 @@ import {
 	parseVmmapSummary,
 	type SessionRunReport,
 } from './bench-sessions-check.ts';
+import { appendHistory, writeHistoryReport, type HistoryEntry } from './bench-sessions-report.ts';
 
 interface RusageSnapshot {
 	timestamp_s: number;
@@ -132,6 +133,9 @@ async function main() {
 	let maxMarginalMib = Number(process.env.MAX_MARGINAL_MIB ?? 110);
 	let toleranceMib = Number(process.env.TOLERANCE_MIB ?? 0);
 	let usePowermetrics = process.env.POWERMETRICS === '1';
+	let label = process.env.LABEL ?? '';
+	let historyFile = process.env.HISTORY ?? '';
+	let htmlOut = process.env.HTML_OUT ?? '';
 
 	for (let i = 0; i < argv.length; i++) {
 		const a = argv[i];
@@ -145,6 +149,9 @@ async function main() {
 		else if (a === '--max-marginal') maxMarginalMib = Number(argv[++i]);
 		else if (a === '--tolerance') toleranceMib = Number(argv[++i]);
 		else if (a === '--powermetrics') usePowermetrics = true;
+		else if (a === '--label') label = argv[++i];
+		else if (a === '--history') historyFile = argv[++i];
+		else if (a === '--html') htmlOut = argv[++i];
 	}
 
 	if (!existsSync(appBin)) {
@@ -378,6 +385,27 @@ async function main() {
 		// Run acceptance gate automatically
 		const baseline = baselineFile ? (JSON.parse(await Bun.file(baselineFile).text()) as SessionRunReport) : undefined;
 		const verdict = evaluateMultiSession(report, baseline, { maxMarginalMib, toleranceMib });
+
+		if (historyFile || htmlOut) {
+			const commit = Bun.spawnSync(['git', 'rev-parse', 'HEAD'], { stdout: 'pipe' }).stdout.toString().trim() || 'unknown';
+			const subject = Bun.spawnSync(['git', 'log', '-1', '--format=%s'], { stdout: 'pipe' }).stdout.toString().trim() || '';
+			const resolvedHistory = historyFile || join(process.cwd(), 'port/results/macos-sessions-history.jsonl');
+			const resolvedHtml = htmlOut || join(homedir(), 'Desktop/rscode-bench-history.html');
+			const entry: HistoryEntry = {
+				...report,
+				label: label || `Run ${commit.slice(0, 7)}`,
+				commit,
+				commit_subject: subject,
+				gate_ok: verdict.ok,
+				gate_failures: verdict.failures,
+				max_marginal_mib: maxMarginalMib,
+			};
+			appendHistory(resolvedHistory, entry);
+			writeHistoryReport(resolvedHistory, resolvedHtml);
+			console.error(`bench-sessions: appended history -> ${resolvedHistory}`);
+			console.error(`bench-sessions: updated HTML dashboard -> ${resolvedHtml}`);
+		}
+
 		for (const note of verdict.notes) {
 			console.error(`gate: ${note}`);
 		}
