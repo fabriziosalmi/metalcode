@@ -642,4 +642,9 @@ mod tests {
             assert_eq!(hardware_crc32c(b"123456789"), 0xe306_9283);
         }
     }
+
+    #[test]
+    fn coalesced_timer_can_be_scheduled() {
+        schedule_coalesced_timer(60_000, 1_000, || {});
+    }
 }

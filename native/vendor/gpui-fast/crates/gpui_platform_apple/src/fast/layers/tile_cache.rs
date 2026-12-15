@@ -24,8 +24,8 @@ use objc2_metal::{
     MTLTextureUsage,
 };
 
-/// How much tile texture memory a window keeps, by default (spec §5.6).
-pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 64 * 1024 * 1024;
+/// How much tile texture memory a window keeps, by default (tuned for 16 GB Apple Silicon multi-session footprint).
+pub(crate) const DEFAULT_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Frames a layer that no frame composites keeps its tiles for; the core
 /// drops such a layer after as many.

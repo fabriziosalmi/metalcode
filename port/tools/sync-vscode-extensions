@@ -1,0 +1,117 @@
+#!/usr/bin/env bun
+// Syncs installed VS Code extensions (~/.vscode/extensions) into MetalCode (~/.metalcode/extensions)
+// using APFS Copy-on-Write clones (`cp -cR`) and rewrites extensions.json paths cleanly.
+//
+// Usage:
+//   port/tools/sync-vscode-extensions                # default Fab core suite
+//   port/tools/sync-vscode-extensions --all          # all extensions installed in VS Code
+//   port/tools/sync-vscode-extensions --only a.b,c.d # explicit comma-separated extension IDs
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
+interface VsCodeExtEntry {
+	identifier?: { id?: string; uuid?: string };
+	version?: string;
+	location?: { $mid?: number; path?: string; fsPath?: string; scheme?: string };
+	relativeLocation?: string;
+	metadata?: Record<string, unknown>;
+	[key: string]: unknown;
+}
+
+const DEFAULT_IDS = [
+	'fabriziosalmi.code-metrics',
+	'fabriziosalmi.speedup-vscode',
+	'fabriziosalmi.l0-git',
+	'fabriziosalmi.agssh',
+	'fabriziosalmi.sec-audit-vscode',
+	'fabriziosalmi.git-infra',
+	'fabriziosalmi.l0-memory',
+	'slopless.vscode-slopless',
+];
+
+const args = process.argv.slice(2);
+const syncAll = args.includes('--all');
+const onlyIdx = args.indexOf('--only');
+const filterIds = syncAll
+	? null
+	: onlyIdx >= 0 && args[onlyIdx + 1]
+		? new Set(args[onlyIdx + 1].split(',').map(s => s.trim().toLowerCase()).filter(Boolean))
+		: new Set(DEFAULT_IDS.map(s => s.toLowerCase()));
+
+const home = homedir();
+const srcDir = process.env.VSCODE_EXTENSIONS_DIR ?? join(home, '.vscode/extensions');
+const dstDir = process.env.METALCODE_EXTENSIONS_DIR ?? join(home, '.metalcode/extensions');
+const srcManifestPath = join(srcDir, 'extensions.json');
+
+if (!existsSync(srcManifestPath)) {
+	console.error(`Source VS Code extensions manifest not found: ${srcManifestPath}`);
+	process.exit(1);
+}
+
+const srcEntries = JSON.parse(readFileSync(srcManifestPath, 'utf8')) as VsCodeExtEntry[];
+mkdirSync(dstDir, { recursive: true });
+
+const dstManifestPath = join(dstDir, 'extensions.json');
+const existingDstEntries: VsCodeExtEntry[] = existsSync(dstManifestPath)
+	? (JSON.parse(readFileSync(dstManifestPath, 'utf8')) as VsCodeExtEntry[])
+	: [];
+
+const byId = new Map<string, VsCodeExtEntry>();
+for (const entry of existingDstEntries) {
+	const id = entry.identifier?.id?.toLowerCase();
+	if (id) byId.set(id, entry);
+}
+
+const synced: Array<{ id: string; version: string; folder: string }> = [];
+const skipped: string[] = [];
+
+for (const entry of srcEntries) {
+	const id = entry.identifier?.id;
+	const rel = entry.relativeLocation;
+	if (!id || !rel) continue;
+	if (filterIds && !filterIds.has(id.toLowerCase())) continue;
+
+	const srcFolder = join(srcDir, rel);
+	if (!existsSync(srcFolder) || !existsSync(join(srcFolder, 'package.json'))) {
+		skipped.push(`${id} (missing ${srcFolder})`);
+		continue;
+	}
+
+	const dstFolder = join(dstDir, rel);
+	rmSync(dstFolder, { recursive: true, force: true });
+	const cow = Bun.spawnSync(['cp', '-cR', srcFolder, dstFolder], { stdout: 'ignore', stderr: 'pipe' });
+	if (cow.exitCode !== 0) {
+		const fallback = Bun.spawnSync(['cp', '-R', srcFolder, dstFolder], { stdout: 'ignore', stderr: 'pipe' });
+		if (fallback.exitCode !== 0) {
+			throw new Error(`Failed to copy ${srcFolder} -> ${dstFolder}: ${fallback.stderr.toString()}`);
+		}
+	}
+
+	// Verify package.json is readable JSON in destination.
+	JSON.parse(readFileSync(join(dstFolder, 'package.json'), 'utf8'));
+
+	const rewritten: VsCodeExtEntry = {
+		...entry,
+		location: {
+			...(entry.location ?? { $mid: 1, scheme: 'file' }),
+			path: dstFolder,
+			fsPath: dstFolder,
+			scheme: 'file',
+		},
+		relativeLocation: rel,
+	};
+	byId.set(id.toLowerCase(), rewritten);
+	synced.push({ id, version: entry.version ?? 'unknown', folder: dstFolder });
+}
+
+const merged = Array.from(byId.values());
+writeFileSync(dstManifestPath, JSON.stringify(merged, null, 2) + '\n');
+
+console.log(`Synced ${synced.length} extensions into ${dstDir}:`);
+for (const item of synced) {
+	console.log(`  - ${item.id}@${item.version}`);
+}
+if (skipped.length) {
+	console.log(`Skipped (${skipped.length}): ${skipped.join(', ')}`);
+}

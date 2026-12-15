@@ -7,9 +7,9 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-APP_SRC="${APP_SRC:-$ROOT/native/target/RSCode.app}"
-ZIP_SRC="${ZIP_SRC:-$(ls -t "$ROOT"/native/target/RSCode-*-darwin-arm64.zip 2>/dev/null | head -n 1 || true)}"
-CLI_BIN="${CLI_BIN:-$HOME/.local/bin/rscode}"
+APP_SRC="${APP_SRC:-$ROOT/native/target/MetalCode.app}"
+ZIP_SRC="${ZIP_SRC:-$(ls -t "$ROOT"/native/target/MetalCode-*-darwin-arm64.zip 2>/dev/null | head -n 1 || true)}"
+CLI_BIN="${CLI_BIN:-$HOME/.local/bin/metalcode}"
 
 usage() {
     echo "Usage: $0 [--local] [ssh-host ...]" >&2
@@ -32,14 +32,15 @@ done
 
 if [ "$DO_LOCAL" -eq 1 ]; then
     [ -d "$APP_SRC" ] || { echo "Missing $APP_SRC — run PROFILE=release-local bun port/tools/package-app first" >&2; exit 1; }
-    echo "==> Installing locally to /Applications/RSCode.app"
-    rm -rf /Applications/RSCode.app
-    ditto "$APP_SRC" /Applications/RSCode.app
-    xattr -dr com.apple.quarantine /Applications/RSCode.app 2>/dev/null || true
+    echo "==> Installing locally to /Applications/MetalCode.app"
+    rm -rf /Applications/MetalCode.app
+    ditto "$APP_SRC" /Applications/MetalCode.app
+    xattr -dr com.apple.quarantine /Applications/MetalCode.app 2>/dev/null || true
     mkdir -p "$(dirname "$CLI_BIN")"
-    ln -sf /Applications/RSCode.app/Contents/Resources/app/bin/code "$CLI_BIN"
-    echo "    Installed: /Applications/RSCode.app ($("$CLI_BIN" --version | head -n 1))"
-    echo "    CLI linked: $CLI_BIN"
+    ln -sf /Applications/MetalCode.app/Contents/Resources/app/bin/code "$CLI_BIN"
+    ln -sf /Applications/MetalCode.app/Contents/Resources/app/bin/code "$HOME/.local/bin/rscode"
+    echo "    Installed: /Applications/MetalCode.app ($("$CLI_BIN" --version | head -n 1))"
+    echo "    CLI linked: $CLI_BIN (and $HOME/.local/bin/rscode)"
 fi
 
 if [ "${#HOSTS[@]}" -gt 0 ]; then
@@ -54,12 +55,13 @@ ZIP_NAME="$1"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR" "/tmp/$ZIP_NAME"' EXIT
 ditto -x -k "/tmp/$ZIP_NAME" "$TMP_DIR"
-rm -rf /Applications/RSCode.app
-mv "$TMP_DIR/RSCode.app" /Applications/RSCode.app
-xattr -dr com.apple.quarantine /Applications/RSCode.app 2>/dev/null || true
+rm -rf /Applications/MetalCode.app
+mv "$TMP_DIR/MetalCode.app" /Applications/MetalCode.app
+xattr -dr com.apple.quarantine /Applications/MetalCode.app 2>/dev/null || true
 mkdir -p "$HOME/.local/bin"
-ln -sf /Applications/RSCode.app/Contents/Resources/app/bin/code "$HOME/.local/bin/rscode"
-echo "    Installed on $(hostname): $(/Applications/RSCode.app/Contents/MacOS/rscode --version | head -n 1)"
+ln -sf /Applications/MetalCode.app/Contents/Resources/app/bin/code "$HOME/.local/bin/metalcode"
+ln -sf /Applications/MetalCode.app/Contents/Resources/app/bin/code "$HOME/.local/bin/rscode"
+echo "    Installed on $(hostname): $(/Applications/MetalCode.app/Contents/MacOS/rscode --version | head -n 1)"
 EOF
     done
 fi

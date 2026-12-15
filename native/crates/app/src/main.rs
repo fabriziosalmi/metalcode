@@ -578,7 +578,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
         None => settings_theme(&extensions, &settings, cx)?,
     };
     let file_icons = settings_file_icons(&extensions, &settings)?;
-    let color_themes = theme::color_themes(&extensions)?;
+    let (color_themes, cached_default_keybindings, cached_command_palette_menu) = cached_window_tables(&extensions)?;
     let settings = Arc::new(Mutex::new(settings));
     // Reclaim transient serde_json/settings/theme allocations immediately via MADV_FREE_REUSABLE.
     power::release_free_pages();
@@ -649,7 +649,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 workbench.extension_host_debug = host_debug.clone();
                 workbench.proposed_api = proposed_api.clone();
                 workbench.cli_profile = cli_profile.clone();
-                workbench.load_keybindings(keybindings::default_keybindings(&extensions), keybindings_file.clone());
+                workbench.load_keybindings(cached_default_keybindings, keybindings_file.clone());
                 // The watchers' errors prompt on a later turn (workspace_watcher.rs `watch_errors`), after
                 // `restore_workspace_state` below.
                 workbench.watch_settings_files(window, cx);
@@ -659,7 +659,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 workbench.start_keybindings_watcher(cx);
                 workbench.start_system_wide_keybindings(window, cx);
                 workbench.register_update_actions(window, cx);
-                workbench.set_command_palette_menu(command_palette::menu(&extensions));
+                workbench.set_command_palette_menu(cached_command_palette_menu);
                 workbench.menus.extend(menus::extension_menus(&extensions));
                 workbench.command_icons = menus::command_icons(&extensions);
                 workbench.submenu_icons = menus::submenu_icons(&extensions);
@@ -1074,10 +1074,41 @@ pub(crate) fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
+/// Caches immutable extension-derived window tables (`color_themes`, `default_keybindings`, `command_palette::menu`)
+/// keyed by extension `(id, location, description ptr)` so windows 2..N skip re-parsing every extension manifest.
+fn cached_window_tables(
+    extensions: &[ScannedExtension],
+) -> anyhow::Result<(Vec<theme::ColorThemeEntry>, Vec<keybindings::Item>, Vec<command_palette::MenuItem>)> {
+    type CacheKey = Vec<(String, PathBuf, usize)>;
+    type CachedTables = (Vec<theme::ColorThemeEntry>, Vec<keybindings::Item>, Vec<command_palette::MenuItem>);
+    static CACHE: std::sync::LazyLock<Mutex<Option<(CacheKey, CachedTables)>>> =
+        std::sync::LazyLock::new(|| Mutex::new(None));
+
+    let key: CacheKey = extensions
+        .iter()
+        .map(|ext| (ext.id.clone(), ext.location.clone(), Arc::as_ptr(&ext.description) as usize))
+        .collect();
+    {
+        let guard = CACHE.lock().unwrap();
+        if let Some((cached_key, tables)) = guard.as_ref()
+            && *cached_key == key
+        {
+            return Ok(tables.clone());
+        }
+    }
+    let tables = (
+        theme::color_themes(extensions)?,
+        keybindings::default_keybindings(extensions),
+        command_palette::menu(extensions),
+    );
+    *CACHE.lock().unwrap() = Some((key, tables.clone()));
+    Ok(tables)
+}
+
 fn default_user_data() -> anyhow::Result<PathBuf> {
     let home = home_dir().ok_or_else(|| anyhow::anyhow!("HOME or USERPROFILE is not set"))?;
-    // Artur: all user data lives in ~/.rscode, product.json `dataFolderName`.
-    let dir = home.join(".rscode");
+    // MetalCode user data lives in ~/.metalcode, matching product.json `dataFolderName`.
+    let dir = home.join(".metalcode");
     move_legacy_user_data(&home.join(".vsrustium"), &dir)?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)

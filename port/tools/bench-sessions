@@ -149,7 +149,11 @@ async function main() {
 	const argv = process.argv.slice(2);
 	let sessions = Number(process.env.SESSIONS ?? 6);
 	let foldersEnv = process.env.FOLDERS ?? '';
-	let appBin = process.env.APP ?? '/Applications/RSCode.app/Contents/MacOS/rscode';
+	let appBin =
+		process.env.APP ??
+		(existsSync('/Applications/MetalCode.app/Contents/MacOS/rscode')
+			? '/Applications/MetalCode.app/Contents/MacOS/rscode'
+			: '/Applications/RSCode.app/Contents/MacOS/rscode');
 	let settleSeconds = Number(process.env.SETTLE_SECONDS ?? 8);
 	let idleSeconds = Number(process.env.IDLE_SECONDS ?? 15);
 	let outFile = process.env.OUT ?? '';
