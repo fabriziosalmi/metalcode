@@ -1,0 +1,388 @@
+#!/usr/bin/env bun
+// macOS multi-session benchmark harness for RSCode (extends port/tools/bench).
+// Opens SESSIONS (default 6) simultaneous sessions on real repositories and measures:
+//   - Physical Footprint via `footprint -p <pid> --swapped` and `proc_pid_rusage` (RUSAGE_INFO_V6)
+//   - Marginal footprint per additional session (target: < 80-110 MiB/session)
+//   - Idle wakeups/sec (pkg_idle_wkups + interrupt_wkups), idle CPU %, and P-core vs E-core instruction/cycle ratio
+//     (via proc_pid_rusage v6 without sudo, plus optional powermetrics when POWERMETRICS=1 under sudo)
+//   - Swap delta (host vm.swapusage delta + per-process footprint --swapped)
+//   - Memory / Autorelease diagnostics (`vmmap --summary` and `leaks --nostacks`)
+//
+// Usage:
+//   port/tools/bench-sessions [--sessions 6] [--folders dir1:dir2:...] [--app /Applications/RSCode.app/Contents/MacOS/rscode]
+//                             [--settle 8] [--idle 15] [--out after.json] [--baseline before.json] [--max-marginal 110]
+// Or via port/tools/bench:
+//   SESSIONS=6 FOLDERS="repo1:repo2:..." port/tools/bench
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import {
+	evaluateMultiSession,
+	parseFootprintOutput,
+	parseLeaksOutput,
+	parseVmmapSummary,
+	type SessionRunReport,
+} from './bench-sessions-check.ts';
+
+interface RusageSnapshot {
+	timestamp_s: number;
+	process_count: number;
+	phys_footprint_bytes: number;
+	lifetime_max_footprint_bytes: number;
+	resident_bytes: number;
+	pkg_idle_wkups: number;
+	interrupt_wkups: number;
+	user_time_s: number;
+	system_time_s: number;
+	instructions: number;
+	p_instructions: number;
+	e_instructions: number;
+	cycles: number;
+	p_cycles: number;
+	e_cycles: number;
+	host_swap_used_bytes: number;
+	host_compressor_bytes: number;
+	host_pressure_level: number;
+	host_load_1m: number;
+	processes: Array<{
+		pid: number;
+		ppid: number;
+		phys_footprint_bytes: number;
+		resident_bytes: number;
+		pkg_idle_wkups: number;
+		interrupt_wkups: number;
+	}>;
+}
+
+function median(values: number[]): number {
+	if (values.length === 0) return 0;
+	const sorted = [...values].sort((a, b) => a - b);
+	const mid = Math.floor(sorted.length / 2);
+	return sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function round2(n: number): number {
+	return Math.round(n * 100) / 100;
+}
+
+function discoverRepos(count: number): string[] {
+	const found: string[] = [];
+	const candidates = [resolve(process.cwd(), '..'), join(process.env.HOME ?? '', 'Documents/git')];
+	const seen = new Set<string>();
+	for (const base of candidates) {
+		if (!existsSync(base)) continue;
+		for (const entry of readdirSync(base)) {
+			const full = join(base, entry);
+			if (seen.has(full)) continue;
+			try {
+				if (statSync(full).isDirectory() && existsSync(join(full, '.git'))) {
+					seen.add(full);
+					found.push(full);
+					if (found.length >= count) return found;
+				}
+			} catch {
+				// skip unreadable entries
+			}
+		}
+	}
+	return found;
+}
+
+function runFootprintOnTree(pids: number[]): { physFootprintBytes: number; dirtyBytes: number; swappedBytes: number } {
+	let physFootprintBytes = 0;
+	let dirtyBytes = 0;
+	let swappedBytes = 0;
+	for (const pid of pids) {
+		const res = Bun.spawnSync(['footprint', '-p', String(pid), '--swapped'], { stdout: 'pipe', stderr: 'pipe' });
+		if (res.exitCode !== 0) continue;
+		const parsed = parseFootprintOutput(res.stdout.toString());
+		physFootprintBytes += parsed.physFootprintBytes;
+		dirtyBytes += parsed.dirtyBytes;
+		swappedBytes += parsed.swappedBytes;
+	}
+	return { physFootprintBytes, dirtyBytes, swappedBytes };
+}
+
+function runRusageSnapshot(bin: string, rootPid: number): RusageSnapshot {
+	const res = Bun.spawnSync([bin, 'snapshot', String(rootPid)], { stdout: 'pipe', stderr: 'pipe' });
+	if (res.exitCode !== 0) {
+		throw new Error(`bench-rusage snapshot failed: ${res.stderr.toString()}`);
+	}
+	return JSON.parse(res.stdout.toString()) as RusageSnapshot;
+}
+
+async function sleepMs(ms: number): Promise<void> {
+	await new Promise(r => setTimeout(r, ms));
+}
+
+async function main() {
+	if (process.platform !== 'darwin') {
+		console.error('bench-sessions: macOS (darwin) only');
+		process.exit(2);
+	}
+
+	const argv = process.argv.slice(2);
+	let sessions = Number(process.env.SESSIONS ?? 6);
+	let foldersEnv = process.env.FOLDERS ?? '';
+	let appBin = process.env.APP ?? '/Applications/RSCode.app/Contents/MacOS/rscode';
+	let settleSeconds = Number(process.env.SETTLE_SECONDS ?? 8);
+	let idleSeconds = Number(process.env.IDLE_SECONDS ?? 15);
+	let outFile = process.env.OUT ?? '';
+	let baselineFile = process.env.BASELINE ?? '';
+	let maxMarginalMib = Number(process.env.MAX_MARGINAL_MIB ?? 110);
+	let toleranceMib = Number(process.env.TOLERANCE_MIB ?? 0);
+	let usePowermetrics = process.env.POWERMETRICS === '1';
+
+	for (let i = 0; i < argv.length; i++) {
+		const a = argv[i];
+		if (a === '--sessions') sessions = Number(argv[++i]);
+		else if (a === '--folders') foldersEnv = argv[++i];
+		else if (a === '--app') appBin = argv[++i];
+		else if (a === '--settle') settleSeconds = Number(argv[++i]);
+		else if (a === '--idle') idleSeconds = Number(argv[++i]);
+		else if (a === '--out') outFile = argv[++i];
+		else if (a === '--baseline') baselineFile = argv[++i];
+		else if (a === '--max-marginal') maxMarginalMib = Number(argv[++i]);
+		else if (a === '--tolerance') toleranceMib = Number(argv[++i]);
+		else if (a === '--powermetrics') usePowermetrics = true;
+	}
+
+	if (!existsSync(appBin)) {
+		console.error(`bench-sessions: app binary not found at ${appBin}`);
+		process.exit(2);
+	}
+
+	let folders = foldersEnv
+		.split(':')
+		.map(s => s.trim())
+		.filter(Boolean);
+	if (folders.length === 0) {
+		folders = discoverRepos(sessions);
+	}
+	if (folders.length < sessions) {
+		if (folders.length === 0) {
+			folders = [process.cwd()];
+		}
+		// Pad with remaining discovered or cycled folders so the requested session count still runs.
+		while (folders.length < sessions) {
+			folders.push(folders[folders.length % folders.length]);
+		}
+	}
+	folders = folders.slice(0, sessions);
+
+	const toolsDir = dirname(resolve(import.meta.path));
+	const scratch = mkdtempSync(join(tmpdir(), 'rscode-bench-sessions-'));
+	const userDataDir = join(scratch, 'user-data');
+	const extensionsDir = join(scratch, 'extensions');
+	mkdirSync(join(userDataDir, 'User'), { recursive: true });
+	mkdirSync(extensionsDir, { recursive: true });
+	writeFileSync(join(userDataDir, 'User/settings.json'), process.env.SETTINGS ?? '{}\n');
+
+	const benchWindowBin = join(scratch, 'bench-window');
+	const benchRusageBin = join(scratch, 'bench-rusage');
+
+	let rootPid = 0;
+	const cleanup = () => {
+		if (rootPid > 0) {
+			Bun.spawnSync([benchWindowBin, 'quit', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' });
+			Bun.spawnSync(['pkill', '-9', '-P', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' });
+			try {
+				process.kill(rootPid, 'SIGKILL');
+			} catch {
+				// already gone
+			}
+		}
+		rmSync(scratch, { recursive: true, force: true });
+	};
+	process.on('SIGINT', () => {
+		cleanup();
+		process.exit(130);
+	});
+
+	try {
+		console.error(`bench-sessions: compiling native Swift helpers...`);
+		for (const [src, out] of [
+			[join(toolsDir, 'bench-window.swift'), benchWindowBin],
+			[join(toolsDir, 'bench-rusage.swift'), benchRusageBin],
+		]) {
+			const c = Bun.spawnSync(['swiftc', '-O', src, '-o', out], { stdout: 'pipe', stderr: 'pipe' });
+			if (c.exitCode !== 0) {
+				throw new Error(`swiftc failed for ${src}: ${c.stderr.toString()}`);
+			}
+		}
+		const selfTest = Bun.spawnSync([benchRusageBin, 'selftest'], { stdout: 'pipe', stderr: 'pipe' });
+		if (selfTest.exitCode !== 0) {
+			throw new Error(`bench-rusage selftest failed: ${selfTest.stderr.toString()}`);
+		}
+		console.error(selfTest.stdout.toString().trim());
+
+		const commonArgs = [
+			'--disable-workspace-trust',
+			'--user-data-dir',
+			userDataDir,
+			'--extensions-dir',
+			extensionsDir,
+		];
+
+		console.error(`bench-sessions: opening session 1/${sessions}: ${folders[0]}`);
+		const first = Bun.spawn([appBin, ...commonArgs, folders[0]], { stdout: 'ignore', stderr: 'ignore' });
+		rootPid = first.pid;
+		const wait1 = Bun.spawnSync([benchWindowBin, 'wait', String(rootPid), '60'], { stdout: 'pipe', stderr: 'pipe' });
+		if (wait1.exitCode !== 0) {
+			throw new Error(`session 1 window did not appear within 60s`);
+		}
+
+		const steps: Array<{
+			session: number;
+			folder: string;
+			rusage_footprint_mib: number;
+			footprint_cmd_mib: number;
+			swapped_mib: number;
+			rss_mib: number;
+			process_count: number;
+			delta_mib: number | null;
+		}> = [];
+
+		let initialSwapBytes = 0;
+
+		for (let s = 1; s <= sessions; s++) {
+			if (s > 1) {
+				console.error(`bench-sessions: opening session ${s}/${sessions}: ${folders[s - 1]}`);
+				Bun.spawnSync([appBin, ...commonArgs, '--new-window', folders[s - 1]], { stdout: 'ignore', stderr: 'ignore' });
+			}
+			await sleepMs(settleSeconds * 1000);
+			const snap = runRusageSnapshot(benchRusageBin, rootPid);
+			if (s === 1) {
+				initialSwapBytes = snap.host_swap_used_bytes;
+			}
+			const pids = snap.processes.map(p => p.pid);
+			const fp = runFootprintOnTree(pids);
+			const rusageMib = snap.phys_footprint_bytes / 1048576;
+			const fpMib = fp.physFootprintBytes > 0 ? fp.physFootprintBytes / 1048576 : rusageMib;
+			const prevMib = steps.length > 0 ? steps[steps.length - 1].footprint_cmd_mib : null;
+			const delta = prevMib !== null ? round2(fpMib - prevMib) : null;
+			steps.push({
+				session: s,
+				folder: folders[s - 1],
+				rusage_footprint_mib: round2(rusageMib),
+				footprint_cmd_mib: round2(fpMib),
+				swapped_mib: round2(fp.swappedBytes / 1048576),
+				rss_mib: round2(snap.resident_bytes / 1048576),
+				process_count: snap.process_count,
+				delta_mib: delta,
+			});
+			console.error(
+				`  session ${s}: footprint=${round2(fpMib)} MiB (rusage=${round2(rusageMib)} MiB, swapped=${round2(fp.swappedBytes / 1048576)} MiB, rss=${round2(snap.resident_bytes / 1048576)} MiB, procs=${snap.process_count}${delta !== null ? `, delta=${delta >= 0 ? '+' : ''}${delta} MiB` : ''})`
+			);
+		}
+
+		// Idle observation window with all N sessions open
+		console.error(`bench-sessions: measuring idle window (${idleSeconds}s) across ${sessions} open sessions...`);
+		const idleStart = runRusageSnapshot(benchRusageBin, rootPid);
+		let powermetricsNote: string | null = null;
+		let pmProc: ReturnType<typeof Bun.spawn> | null = null;
+		if (usePowermetrics) {
+			pmProc = Bun.spawn(['sudo', '-n', 'powermetrics', '--samplers', 'cpu_power', '-i', String(idleSeconds * 1000), '-n', '1'], {
+				stdout: 'pipe',
+				stderr: 'pipe',
+			});
+		}
+		await sleepMs(idleSeconds * 1000);
+		const idleEnd = runRusageSnapshot(benchRusageBin, rootPid);
+		if (pmProc) {
+			const pmOut = await new Response(pmProc.stdout).text();
+			const clusterLines = pmOut.split('\n').filter(l => /Cluster HW active residency|E-Cluster|P-Cluster/i.test(l));
+			powermetricsNote = clusterLines.join(' | ') || 'powermetrics unavailable (requires passwordless sudo)';
+		}
+
+		const dt = Math.max(0.1, idleEnd.timestamp_s - idleStart.timestamp_s);
+		const dIdleWkups = Math.max(0, idleEnd.pkg_idle_wkups - idleStart.pkg_idle_wkups);
+		const dIntWkups = Math.max(0, idleEnd.interrupt_wkups - idleStart.interrupt_wkups);
+		const dCpu = Math.max(0, (idleEnd.user_time_s + idleEnd.system_time_s) - (idleStart.user_time_s + idleStart.system_time_s));
+		const dInst = Math.max(0, idleEnd.instructions - idleStart.instructions);
+		const dPInst = Math.max(0, idleEnd.p_instructions - idleStart.p_instructions);
+		const pCorePct = dInst > 0 ? round2((dPInst / dInst) * 100) : null;
+		const eCorePct = pCorePct !== null ? round2(100 - pCorePct) : null;
+		const swapDeltaMib = round2((idleEnd.host_swap_used_bytes - initialSwapBytes) / 1048576);
+
+		// vmmap --summary & leaks --nostacks on main app PID
+		const vmmapRes = Bun.spawnSync(['vmmap', '--summary', String(rootPid)], { stdout: 'pipe', stderr: 'pipe' });
+		const vmmapSummary = parseVmmapSummary(vmmapRes.stdout.toString());
+		const leaksRes = Bun.spawnSync(['leaks', '--nostacks', String(rootPid)], { stdout: 'pipe', stderr: 'pipe' });
+		const leaksCombined = `${leaksRes.stdout.toString()}\n${leaksRes.stderr.toString()}`;
+		const leaksSummary = parseLeaksOutput(leaksCombined);
+
+		// Clean quit
+		Bun.spawnSync([benchWindowBin, 'quit', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' });
+		for (let i = 0; i < 60; i++) {
+			const alive = Bun.spawnSync(['ps', '-p', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
+			if (!alive) break;
+			await sleepMs(100);
+		}
+		rootPid = 0;
+
+		const deltas = steps.slice(1).map(st => st.delta_mib ?? 0);
+		const marginalMean = sessions > 1 ? round2((steps[steps.length - 1].footprint_cmd_mib - steps[0].footprint_cmd_mib) / (sessions - 1)) : 0;
+		const marginalMedian = round2(median(deltas));
+
+		const report: SessionRunReport & {
+			app: string;
+			timestamp: string;
+			steps: typeof steps;
+			vmmap: typeof vmmapSummary;
+			powermetrics: string | null;
+			host_pressure_level: number;
+			host_load_1m: number;
+		} = {
+			app: appBin,
+			timestamp: new Date().toISOString(),
+			sessions,
+			marginal_footprint_mib: {
+				mean: marginalMean,
+				median: marginalMedian,
+				deltas,
+			},
+			final_footprint_mib: steps[steps.length - 1].footprint_cmd_mib,
+			final_swapped_mib: steps[steps.length - 1].swapped_mib,
+			idle: {
+				seconds: round2(dt),
+				wakeups_per_sec: round2(dIdleWkups / dt),
+				interrupt_wakeups_per_sec: round2(dIntWkups / dt),
+				cpu_pct: round2((dCpu / dt) * 100),
+				p_core_instruction_pct: pCorePct,
+				e_core_instruction_pct: eCorePct,
+				swap_delta_mib: swapDeltaMib,
+			},
+			leaks: leaksSummary,
+			vmmap: vmmapSummary,
+			powermetrics: powermetricsNote,
+			host_pressure_level: idleEnd.host_pressure_level,
+			host_load_1m: round2(idleEnd.host_load_1m),
+			steps,
+		};
+
+		const json = JSON.stringify(report, null, 2);
+		if (outFile) {
+			writeFileSync(outFile, `${json}\n`);
+			console.error(`bench-sessions: wrote ${outFile}`);
+		} else {
+			console.log(json);
+		}
+
+		// Run acceptance gate automatically
+		const baseline = baselineFile ? (JSON.parse(await Bun.file(baselineFile).text()) as SessionRunReport) : undefined;
+		const verdict = evaluateMultiSession(report, baseline, { maxMarginalMib, toleranceMib });
+		for (const note of verdict.notes) {
+			console.error(`gate: ${note}`);
+		}
+		for (const fail of verdict.failures) {
+			console.error(`FAIL: ${fail}`);
+		}
+		console.error(verdict.ok ? 'bench-sessions gate: PASS' : `bench-sessions gate: FAIL (${verdict.failures.length})`);
+		process.exit(verdict.ok ? 0 : 1);
+	} finally {
+		cleanup();
+	}
+}
+
+await main();

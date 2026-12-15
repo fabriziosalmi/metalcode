@@ -107,6 +107,11 @@ The machine is shared, and its load changes a time by about 30%. Check the load 
 | Quick Open | `cargo gc test --release -p app -- --ignored quick_open_keystroke_time --nocapture` | Scoring 100,000 files takes 150 ms or more per keystroke |
 | Command Palette | `cargo gc test --release -p app -- --ignored command_palette_keystroke_time --nocapture` | Filtering the palette menu's commands while typing "toggle word wrap" takes 16 ms or more per keystroke |
 | Memory over a session | `port/tools/studio --lane 'port/tools/memory-soak'` with `MODE` browse, typing or all, after `port/tools/package-app` | The window process's footprint over the last 5 rounds is over 1.3 times that of rounds 3 to 7 (`port/notes.md`, issue 116) |
+| Multi-session macOS footprint (6 sessions) | `SESSIONS=6 port/tools/bench --out after.json --baseline before.json` (`port/tools/bench-sessions`, `port/tools/bench-sessions-check.ts`, `port/tools/bench-rusage.swift`) | Marginal physical footprint per additional session exceeds 110 MiB (target 80–110 MiB), regresses above baseline, or increases leaks count |
+
+### Multi-session macOS acceptance rule
+
+Every PR that touches memory, window/session lifecycle, extension host, or hot paths must keep or reduce the marginal physical footprint per additional open session (target: under 80–110 MiB per added session across 6 simultaneous repositories measured with `footprint -p <pid> --swapped`, `proc_pid_rusage` v6 wakeups and P-core/E-core counters, swap delta, `vmmap --summary`, and `leaks --nostacks`) without breaking any VS Code compatibility tests. `port/tools/bench-sessions-check.ts` fails with exit code 1 on any marginal footprint regression against baseline or any run above 110 MiB/session.
 
 `port/tools/bench-check.ts` reads the output of `port/tools/bench` and `port/budgets.json`. It prints each metric with its limit and exits 1 on a failure. `port/tools/bench-check.test.ts` shows it red on a planted regression.
 

@@ -26,6 +26,11 @@
 #   default the cache stays warm.
 set -euo pipefail
 
+# Multi-session macOS mode: SESSIONS=6 [FOLDERS="repo1:repo2:..."] port/tools/bench [args...]
+if [[ -n ${SESSIONS:-} ]]; then
+  exec "$(dirname "$0")/bench-sessions" "$@"
+fi
+
 source "$(dirname "$0")/gui-lock.sh"
 RUNS=${RUNS:-5}
 IDLE_FROM=${IDLE_FROM:-60}
