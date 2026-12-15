@@ -17,7 +17,7 @@ import { vscodeSrc } from './vscode-src.ts';
 
 const root = process.cwd();
 const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.150.0');
-const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? join(ref, 'extensions');
+const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? (existsSync(join(ref, 'extensions')) ? join(ref, 'extensions') : join(vscodeSrc, 'extensions'));
 const out = process.env.OUT ?? join(root, 'native/target/RSCode.app');
 const identity = process.env.IDENTITY ?? '-';
 // VS Code's target platform names (darwin-arm64, darwin-x64), as stores/mod.rs CURRENT_TARGET_PLATFORM and the update feeds.
@@ -46,7 +46,8 @@ const app = join(contents, 'Resources/app');
 mkdirSync(join(contents, 'MacOS'), { recursive: true });
 mkdirSync(app, { recursive: true });
 
-cpSync(arch === hostArch ? 'native/target/release/rscode' : `native/target/${rustTarget}/release/rscode`, join(contents, 'MacOS/rscode'));
+const profile = process.env.PROFILE ?? 'release';
+cpSync(arch === hostArch ? `native/target/${profile}/rscode` : `native/target/${rustTarget}/${profile}/rscode`, join(contents, 'MacOS/rscode'));
 cpSync(arch === hostArch ? realpathSync(Bun.which('bun')!) : await downloadBun(), join(contents, 'MacOS/bun'));
 // gulpfile.vscode.ts: the shell command's script, with the app binary for Electron's (cli.rs takes the CLI part).
 const shellCommand = readFileSync(join(vscodeSrc, 'resources/darwin/bin/code.sh'), 'utf8').replaceAll('@@APPNAME@@', product.applicationName).replaceAll('@@NAME@@', 'rscode');
@@ -84,8 +85,16 @@ if (wrongArch.length) {
 	throw new Error(`not ${machOArch}: ${wrongArch.join(', ')}`);
 }
 
-// Info.plist: the reference build's document types (build/lib/electron.ts), the port's names and URL protocol.
-const reference = JSON.parse(await Bun.$`plutil -convert json -o - ${join(ref, '.build/electron/Code - OSS.app/Contents/Info.plist')}`.text());
+// Info.plist: the reference build's document types (build/lib/electron.ts) when present (or VS Code.app fallback),
+// the port's names, URL protocol, and microphone usage description (#469).
+const refPlistCandidates = [
+	join(ref, '.build/electron/Code - OSS.app/Contents/Info.plist'),
+	'/Applications/Visual Studio Code.app/Contents/Info.plist',
+];
+const refPlistPath = refPlistCandidates.find(p => existsSync(p));
+const reference = refPlistPath
+	? JSON.parse(await Bun.$`plutil -convert json -o - ${refPlistPath}`.text())
+	: { CFBundleDocumentTypes: [] };
 const plist = {
 	CFBundleDevelopmentRegion: 'en',
 	CFBundleDisplayName: product.nameLong,
@@ -98,7 +107,7 @@ const plist = {
 	CFBundlePackageType: 'APPL',
 	CFBundleShortVersionString: version,
 	CFBundleVersion: version,
-	CFBundleDocumentTypes: reference.CFBundleDocumentTypes,
+	CFBundleDocumentTypes: reference.CFBundleDocumentTypes ?? [],
 	CFBundleURLTypes: [{ CFBundleTypeRole: 'Viewer', CFBundleURLName: product.nameLong, CFBundleURLSchemes: [product.urlProtocol] }],
 	LSApplicationCategoryType: 'public.app-category.developer-tools',
 	// libghostty-vt builds for macOS 13.0 at the least: Ghostty's Config.zig forces it on a macOS host.
@@ -106,6 +115,7 @@ const plist = {
 	NSHighResolutionCapable: true,
 	NSSupportsAutomaticGraphicsSwitching: true,
 	NSPrincipalClass: 'NSApplication',
+	NSMicrophoneUsageDescription: reference.NSMicrophoneUsageDescription ?? 'An application in RSCode wants to use the Microphone.',
 	NSHumanReadableCopyright: 'Copyright (C) RSCode contributors and Microsoft Corporation. Apache License 2.0, portions MIT License.',
 };
 writeFileSync(join(contents, 'Info.plist.json'), JSON.stringify(plist));
@@ -118,12 +128,15 @@ await Bun.$`xcrun actool ${join(root, 'port/AppIcon.icon')} --compile ${join(con
 if (!existsSync(join(contents, 'Resources/Assets.car')) || !existsSync(join(contents, 'Resources/AppIcon.icns'))) {
 	throw new Error('actool wrote no app icon');
 }
-for (const icon of new Set<string>(reference.CFBundleDocumentTypes.map((type: { CFBundleTypeIconFile: string }) => type.CFBundleTypeIconFile))) {
-	cpSync(join(vscodeSrc, 'resources/darwin', icon), join(contents, 'Resources', icon));
+for (const icon of new Set<string>((reference.CFBundleDocumentTypes ?? []).map((type: { CFBundleTypeIconFile?: string }) => type.CFBundleTypeIconFile).filter((x: string | undefined): x is string => Boolean(x)))) {
+	const srcIcon = join(vscodeSrc, 'resources/darwin', icon);
+	if (existsSync(srcIcon)) {
+		cpSync(srcIcon, join(contents, 'Resources', icon));
+	}
 }
 
 // Every Mach-O inside is signed first (native modules, ripgrep, bun), then the app; bun needs JIT and the
-// executable memory of JavaScriptCore, and loads native modules signed by others.
+// executable memory of JavaScriptCore, loads native modules signed by others, and audio-input for dictation (#469).
 const entitlements = join(contents, '..', '..', 'rscode.entitlements');
 writeFileSync(entitlements, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -131,6 +144,7 @@ writeFileSync(entitlements, `<?xml version="1.0" encoding="UTF-8"?>
 <key>com.apple.security.cs.allow-jit</key><true/>
 <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
 <key>com.apple.security.cs.disable-library-validation</key><true/>
+<key>com.apple.security.device.audio-input</key><true/>
 </dict></plist>
 `);
 const binaries = machO.filter(file => file.startsWith(app));
@@ -185,6 +199,10 @@ const status = (await Bun.$`spctl --status`.nothrow().text()).trim();
 if (status !== 'assessments enabled') {
 	console.log(`spctl -a: not assessed, Gatekeeper reports "${status}"`);
 	process.exit(verify.exitCode || 3);
+}
+if (identity === '-') {
+	console.log('spctl -a: skipped for ad-hoc signature ("-")');
+	process.exit(verify.exitCode);
 }
 const assessment = await Bun.$`spctl -a -vv ${out}`.nothrow();
 console.log(`spctl -a: exit ${assessment.exitCode}: ${assessment.stderr.toString().trim()}`);

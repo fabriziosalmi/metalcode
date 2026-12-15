@@ -60,3 +60,10 @@ opt-level = 1
 debug = "limited"
 lto = "fat"
 codegen-units = 1
+
+# Fast local release build for 16 GB Apple Silicon machines: thin LTO keeps peak RAM low and builds fast.
+[profile.release-local]
+inherits = "release"
+debug = 0
+lto = "thin"
+codegen-units = 16
