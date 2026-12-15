@@ -103,8 +103,8 @@ function runFootprintOnTree(pids: number[]): { physFootprintBytes: number; dirty
 	return { physFootprintBytes, dirtyBytes, swappedBytes };
 }
 
-function runRusageSnapshot(bin: string, rootPid: number): RusageSnapshot {
-	const res = Bun.spawnSync([bin, 'snapshot', String(rootPid)], { stdout: 'pipe', stderr: 'pipe' });
+function runRusageSnapshot(bin: string, rootPids: number[]): RusageSnapshot {
+	const res = Bun.spawnSync([bin, 'snapshot', ...rootPids.map(String)], { stdout: 'pipe', stderr: 'pipe' });
 	if (res.exitCode !== 0) {
 		throw new Error(`bench-rusage snapshot failed: ${res.stderr.toString()}`);
 	}
@@ -181,13 +181,13 @@ async function main() {
 	const benchWindowBin = join(scratch, 'bench-window');
 	const benchRusageBin = join(scratch, 'bench-rusage');
 
-	let rootPid = 0;
+	const rootPids: number[] = [];
 	const cleanup = () => {
-		if (rootPid > 0) {
-			Bun.spawnSync([benchWindowBin, 'quit', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' });
-			Bun.spawnSync(['pkill', '-9', '-P', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' });
+		for (const pid of rootPids) {
+			Bun.spawnSync([benchWindowBin, 'quit', String(pid)], { stdout: 'ignore', stderr: 'ignore' });
+			Bun.spawnSync(['pkill', '-9', '-P', String(pid)], { stdout: 'ignore', stderr: 'ignore' });
 			try {
-				process.kill(rootPid, 'SIGKILL');
+				process.kill(pid, 'SIGKILL');
 			} catch {
 				// already gone
 			}
@@ -226,8 +226,8 @@ async function main() {
 
 		console.error(`bench-sessions: opening session 1/${sessions}: ${folders[0]}`);
 		const first = Bun.spawn([appBin, ...commonArgs, folders[0]], { stdout: 'ignore', stderr: 'ignore' });
-		rootPid = first.pid;
-		const wait1 = Bun.spawnSync([benchWindowBin, 'wait', String(rootPid), '60'], { stdout: 'pipe', stderr: 'pipe' });
+		rootPids.push(first.pid);
+		const wait1 = Bun.spawnSync([benchWindowBin, 'wait', String(first.pid), '60'], { stdout: 'pipe', stderr: 'pipe' });
 		if (wait1.exitCode !== 0) {
 			throw new Error(`session 1 window did not appear within 60s`);
 		}
@@ -248,10 +248,11 @@ async function main() {
 		for (let s = 1; s <= sessions; s++) {
 			if (s > 1) {
 				console.error(`bench-sessions: opening session ${s}/${sessions}: ${folders[s - 1]}`);
-				Bun.spawnSync([appBin, ...commonArgs, '--new-window', folders[s - 1]], { stdout: 'ignore', stderr: 'ignore' });
+				const next = Bun.spawn([appBin, ...commonArgs, '--new-window', folders[s - 1]], { stdout: 'ignore', stderr: 'ignore' });
+				rootPids.push(next.pid);
 			}
 			await sleepMs(settleSeconds * 1000);
-			const snap = runRusageSnapshot(benchRusageBin, rootPid);
+			const snap = runRusageSnapshot(benchRusageBin, rootPids);
 			if (s === 1) {
 				initialSwapBytes = snap.host_swap_used_bytes;
 			}
@@ -278,7 +279,7 @@ async function main() {
 
 		// Idle observation window with all N sessions open
 		console.error(`bench-sessions: measuring idle window (${idleSeconds}s) across ${sessions} open sessions...`);
-		const idleStart = runRusageSnapshot(benchRusageBin, rootPid);
+		const idleStart = runRusageSnapshot(benchRusageBin, rootPids);
 		let powermetricsNote: string | null = null;
 		let pmProc: ReturnType<typeof Bun.spawn> | null = null;
 		if (usePowermetrics) {
@@ -288,7 +289,7 @@ async function main() {
 			});
 		}
 		await sleepMs(idleSeconds * 1000);
-		const idleEnd = runRusageSnapshot(benchRusageBin, rootPid);
+		const idleEnd = runRusageSnapshot(benchRusageBin, rootPids);
 		if (pmProc) {
 			const pmOut = await new Response(pmProc.stdout).text();
 			const clusterLines = pmOut.split('\n').filter(l => /Cluster HW active residency|E-Cluster|P-Cluster/i.test(l));
@@ -305,21 +306,26 @@ async function main() {
 		const eCorePct = pCorePct !== null ? round2(100 - pCorePct) : null;
 		const swapDeltaMib = round2((idleEnd.host_swap_used_bytes - initialSwapBytes) / 1048576);
 
-		// vmmap --summary & leaks --nostacks on main app PID
-		const vmmapRes = Bun.spawnSync(['vmmap', '--summary', String(rootPid)], { stdout: 'pipe', stderr: 'pipe' });
+		// vmmap --summary & leaks --nostacks on primary app PID
+		const primaryPid = rootPids[0];
+		const vmmapRes = Bun.spawnSync(['vmmap', '--summary', String(primaryPid)], { stdout: 'pipe', stderr: 'pipe' });
 		const vmmapSummary = parseVmmapSummary(vmmapRes.stdout.toString());
-		const leaksRes = Bun.spawnSync(['leaks', '--nostacks', String(rootPid)], { stdout: 'pipe', stderr: 'pipe' });
+		const leaksRes = Bun.spawnSync(['leaks', '--nostacks', String(primaryPid)], { stdout: 'pipe', stderr: 'pipe' });
 		const leaksCombined = `${leaksRes.stdout.toString()}\n${leaksRes.stderr.toString()}`;
 		const leaksSummary = parseLeaksOutput(leaksCombined);
 
-		// Clean quit
-		Bun.spawnSync([benchWindowBin, 'quit', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' });
+		// Clean quit of all launched root processes
+		for (const pid of rootPids) {
+			Bun.spawnSync([benchWindowBin, 'quit', String(pid)], { stdout: 'ignore', stderr: 'ignore' });
+		}
 		for (let i = 0; i < 60; i++) {
-			const alive = Bun.spawnSync(['ps', '-p', String(rootPid)], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0;
-			if (!alive) break;
+			const anyAlive = rootPids.some(
+				pid => Bun.spawnSync(['ps', '-p', String(pid)], { stdout: 'ignore', stderr: 'ignore' }).exitCode === 0
+			);
+			if (!anyAlive) break;
 			await sleepMs(100);
 		}
-		rootPid = 0;
+		rootPids.length = 0;
 
 		const deltas = steps.slice(1).map(st => st.delta_mib ?? 0);
 		const marginalMean = sessions > 1 ? round2((steps[steps.length - 1].footprint_cmd_mib - steps[0].footprint_cmd_mib) / (sessions - 1)) : 0;
