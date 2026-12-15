@@ -140,7 +140,7 @@ impl Drop for Storage {
             self.erroneous = true;
         }
         let result = match self.erroneous || self.in_memory_fallback {
-            false => fs::copy(&path, backup_path(&path)).map(drop).map_err(Box::from),
+            false => atomic_copy(&path, &backup_path(&path)).map_err(Box::from),
             true => recover(&path, &self.items),
         };
         if let Err(error) = result {
@@ -198,18 +198,45 @@ fn text(value: ValueRef) -> String {
     }
 }
 
-/// Recreates the file from `items` and backs it up, as upstream's recovery connection does on its own close.
-fn recover(path: &Path, items: &BTreeMap<String, String>) -> Result<(), Box<dyn Error>> {
-    fs::remove_file(path)?;
-    let mut connection = do_connect(path)?;
-    let transaction = connection.transaction()?;
-    for (key, value) in items {
-        let row: [&dyn ToSql; 2] = [key, value];
-        transaction.execute("INSERT INTO ItemTable VALUES (?1, ?2)", row.as_slice())?;
+/// Copies `src` to a sibling temp file and atomically renames it onto `dst`, so a crash mid-copy never truncates `dst`.
+fn atomic_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut tmp = dst.as_os_str().to_owned();
+    tmp.push(format!(".tmp.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    fs::copy(src, &tmp)?;
+    if let Err(error) = fs::rename(&tmp, dst) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
     }
-    transaction.commit()?;
-    connection.close().map_err(|(_, error)| error)?;
-    fs::copy(path, backup_path(path))?;
+    Ok(())
+}
+
+/// Recreates the file atomically in a sibling temp file, renames it over `path`, and updates `.backup` atomically.
+fn recover(path: &Path, items: &BTreeMap<String, String>) -> Result<(), Box<dyn Error>> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".recover.{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    let _ = fs::remove_file(&tmp);
+    let build = (|| -> Result<(), Box<dyn Error>> {
+        let mut connection = do_connect(&tmp)?;
+        let transaction = connection.transaction()?;
+        for (key, value) in items {
+            let row: [&dyn ToSql; 2] = [key, value];
+            transaction.execute("INSERT INTO ItemTable VALUES (?1, ?2)", row.as_slice())?;
+        }
+        transaction.commit()?;
+        connection.close().map_err(|(_, error)| error)?;
+        Ok(())
+    })();
+    if let Err(error) = build {
+        let _ = fs::remove_file(&tmp);
+        return Err(error);
+    }
+    if let Err(error) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(Box::from(error));
+    }
+    atomic_copy(path, &backup_path(path))?;
     Ok(())
 }
 
