@@ -445,6 +445,8 @@ pub struct Workbench {
     pub(super) session_frozen: bool,
     /// Pending debounce timer before freezing an occluded window.
     cold_freeze_timer: Option<gpui::Task<()>>,
+    /// RAII guard unregistering `NSWindowDidChangeOcclusionStateNotification` when this window closes.
+    pub(crate) occlusion_guard: Option<crate::power::WindowOcclusionGuard>,
     /// PID of this window's running Extension Host process, used for `PRIO_DARWIN_BG` throttling when occluded.
     pub(crate) exthost_pid: Option<u32>,
     unicode_highlight: unicode_highlight::UnicodeHighlight,
@@ -901,6 +903,7 @@ impl Workbench {
             window_active: true,
             session_frozen: false,
             cold_freeze_timer: None,
+            occlusion_guard: None,
             exthost_pid: None,
             unicode_highlight: Default::default(),
             unusual_line_terminators: Default::default(),

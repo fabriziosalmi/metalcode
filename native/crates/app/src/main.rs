@@ -627,7 +627,7 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
                 {
                     let (occluded_tx, mut occluded_rx) = futures::channel::mpsc::unbounded();
-                    power::watch_window_occlusion(window, occluded_tx);
+                    workbench.occlusion_guard = power::watch_window_occlusion(window, occluded_tx);
                     cx.spawn_in(window, async move |workbench, cx| {
                         while let Some(occluded) = futures::StreamExt::next(&mut occluded_rx).await {
                             let _ = workbench.update_in(cx, |workbench, window, cx| workbench.set_window_occluded(occluded, window, cx));

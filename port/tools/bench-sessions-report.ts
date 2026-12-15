@@ -8,7 +8,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { SessionRunReport } from './bench-sessions-check.ts';
+import type { PerPidBreakdown, SessionRunReport } from './bench-sessions-check.ts';
 
 export interface HistoryEntry extends SessionRunReport {
 	label: string;
@@ -19,6 +19,7 @@ export interface HistoryEntry extends SessionRunReport {
 	gate_ok: boolean;
 	gate_failures: string[];
 	max_marginal_mib: number;
+	per_pid?: PerPidBreakdown[];
 	vmmap: { totalDirtyMib: number | null; totalSwappedMib: number | null; autoreleaseDirtyMib: number | null };
 	host_pressure_level: number;
 	host_load_1m: number;
@@ -304,6 +305,26 @@ export function renderHistoryHtml(entries: HistoryEntry[]): string {
 						.join('')}
 				</tbody>
 			</table>
+			${
+				e.per_pid && e.per_pid.length > 0
+					? `<table class="sub-table">
+				<thead><tr><th>PID</th><th>Role</th><th class="num">phys_footprint</th><th class="num">Swapped</th><th>Top 5 Memory Categories (Dirty)</th></tr></thead>
+				<tbody>
+					${e.per_pid
+						.map(
+							p => `<tr>
+						<td><code>${p.pid}</code></td>
+						<td><strong>${esc(p.role)}</strong></td>
+						<td class="num">${fmt(p.physFootprintMib, 1)} MiB</td>
+						<td class="num">${fmt(p.swappedMib, 1)} MiB</td>
+						<td class="muted">${esc(p.topCategories.map(c => `${c.name}: ${c.dirtyMib} MiB`).join(' · '))}</td>
+					</tr>`
+						)
+						.join('')}
+				</tbody>
+			</table>`
+					: ''
+			}
 		</details>`
 		)
 		.join('');

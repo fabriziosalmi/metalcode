@@ -21,6 +21,7 @@ import {
 	parseFootprintOutput,
 	parseLeaksOutput,
 	parseVmmapSummary,
+	type PerPidBreakdown,
 	type SessionRunReport,
 } from './bench-sessions-check.ts';
 import { appendHistory, writeHistoryReport, type HistoryEntry } from './bench-sessions-report.ts';
@@ -89,10 +90,26 @@ function discoverRepos(count: number): string[] {
 	return found;
 }
 
-function runFootprintOnTree(pids: number[]): { physFootprintBytes: number; dirtyBytes: number; swappedBytes: number } {
+function classifyPid(pid: number): string {
+	const cmd = Bun.spawnSync(['ps', '-o', 'command=', '-p', String(pid)], { stdout: 'pipe', stderr: 'pipe' })
+		.stdout.toString()
+		.trim();
+	if (cmd.includes('bootstrap-exthost')) return 'bun-exthost';
+	if (cmd.includes('/MacOS/rscode') || cmd.endsWith('/rscode')) return 'rscode-main';
+	const bin = cmd.split(/\s+/)[0]?.split('/').pop() || 'child';
+	return `child:${bin}`;
+}
+
+function runFootprintOnTree(pids: number[]): {
+	physFootprintBytes: number;
+	dirtyBytes: number;
+	swappedBytes: number;
+	perPid: PerPidBreakdown[];
+} {
 	let physFootprintBytes = 0;
 	let dirtyBytes = 0;
 	let swappedBytes = 0;
+	const perPid: PerPidBreakdown[] = [];
 	for (const pid of pids) {
 		const res = Bun.spawnSync(['footprint', '-p', String(pid), '--swapped'], { stdout: 'pipe', stderr: 'pipe' });
 		if (res.exitCode !== 0) continue;
@@ -100,8 +117,15 @@ function runFootprintOnTree(pids: number[]): { physFootprintBytes: number; dirty
 		physFootprintBytes += parsed.physFootprintBytes;
 		dirtyBytes += parsed.dirtyBytes;
 		swappedBytes += parsed.swappedBytes;
+		perPid.push({
+			pid,
+			role: classifyPid(pid),
+			physFootprintMib: round2(parsed.physFootprintBytes / 1048576),
+			swappedMib: round2(parsed.swappedBytes / 1048576),
+			topCategories: parsed.categories.slice(0, 5),
+		});
 	}
-	return { physFootprintBytes, dirtyBytes, swappedBytes };
+	return { physFootprintBytes, dirtyBytes, swappedBytes, perPid };
 }
 
 function runRusageSnapshot(bin: string, rootPids: number[]): RusageSnapshot {
@@ -251,6 +275,7 @@ async function main() {
 		}> = [];
 
 		let initialSwapBytes = 0;
+		let finalPerPid: PerPidBreakdown[] = [];
 
 		for (let s = 1; s <= sessions; s++) {
 			if (s > 1) {
@@ -265,6 +290,13 @@ async function main() {
 			}
 			const pids = snap.processes.map(p => p.pid);
 			const fp = runFootprintOnTree(pids);
+			if (s === sessions) {
+				finalPerPid = fp.perPid;
+				for (const item of finalPerPid) {
+					const cats = item.topCategories.map(c => `${c.name}=${c.dirtyMib}M`).join(', ');
+					console.error(`    pid ${item.pid} (${item.role}): ${item.physFootprintMib} MiB (swapped ${item.swappedMib} MiB) [${cats}]`);
+				}
+			}
 			const rusageMib = snap.phys_footprint_bytes / 1048576;
 			const fpMib = fp.physFootprintBytes > 0 ? fp.physFootprintBytes / 1048576 : rusageMib;
 			const prevMib = steps.length > 0 ? steps[steps.length - 1].footprint_cmd_mib : null;
@@ -342,6 +374,7 @@ async function main() {
 			app: string;
 			timestamp: string;
 			steps: typeof steps;
+			per_pid: PerPidBreakdown[];
 			vmmap: typeof vmmapSummary;
 			powermetrics: string | null;
 			host_pressure_level: number;
@@ -372,6 +405,7 @@ async function main() {
 			host_pressure_level: idleEnd.host_pressure_level,
 			host_load_1m: round2(idleEnd.host_load_1m),
 			steps,
+			per_pid: finalPerPid,
 		};
 
 		const json = JSON.stringify(report, null, 2);

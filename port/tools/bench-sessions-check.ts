@@ -110,24 +110,59 @@ export function parseSizeToBytes(raw: string): number {
 	}
 }
 
-export function parseFootprintOutput(output: string): { physFootprintBytes: number; dirtyBytes: number; swappedBytes: number } {
+export interface MemoryCategory {
+	name: string;
+	dirtyMib: number;
+	swappedMib: number;
+}
+
+export interface PerPidBreakdown {
+	pid: number;
+	role: string;
+	physFootprintMib: number;
+	swappedMib: number;
+	topCategories: MemoryCategory[];
+}
+
+export function parseFootprintOutput(output: string): {
+	physFootprintBytes: number;
+	dirtyBytes: number;
+	swappedBytes: number;
+	categories: MemoryCategory[];
+} {
 	let physFootprintBytes = 0;
 	let dirtyBytes = 0;
 	let swappedBytes = 0;
+	const categories: MemoryCategory[] = [];
 
 	const aux = output.match(/phys_footprint:\s*([\d.]+\s*[A-Za-z]+)/);
 	if (aux) {
 		physFootprintBytes = parseSizeToBytes(aux[1]);
 	}
-	const totalLine = output.match(/^\s*([\d.]+\s*[A-Za-z]+)\s+([\d.]+\s*[A-Za-z]+)\s+[\d.]+\s*[A-Za-z]+\s+[\d.]+\s*[A-Za-z]+\s+\d+\s+TOTAL\s*$/m);
-	if (totalLine) {
-		dirtyBytes = parseSizeToBytes(totalLine[1]);
-		swappedBytes = parseSizeToBytes(totalLine[2]);
+	for (const line of output.split('\n')) {
+		const m = line.match(
+			/^\s*([\d.]+\s*[A-Za-z]+)\s+([\d.]+\s*[A-Za-z]+)\s+[\d.]+\s*[A-Za-z]+\s+[\d.]+\s*[A-Za-z]+\s+\d+\s+(.+?)\s*$/
+		);
+		if (!m) continue;
+		const dirty = parseSizeToBytes(m[1]);
+		const swapped = parseSizeToBytes(m[2]);
+		const name = m[3].trim();
+		if (name === 'TOTAL') {
+			dirtyBytes = dirty;
+			swappedBytes = swapped;
+		} else {
+			categories.push({
+				name,
+				dirtyMib: Math.round((dirty / 1048576) * 100) / 100,
+				swappedMib: Math.round((swapped / 1048576) * 100) / 100,
+			});
+		}
 	}
+	categories.sort((a, b) => (b.dirtyMib + b.swappedMib) - (a.dirtyMib + a.swappedMib));
 	if (physFootprintBytes === 0 && dirtyBytes > 0) {
 		physFootprintBytes = dirtyBytes;
 	}
-	return { physFootprintBytes, dirtyBytes, swappedBytes };
+	return { physFootprintBytes, dirtyBytes, swappedBytes, categories };
 }
 
 export function parseLeaksOutput(output: string): { status: 'ok' | 'restricted' | 'error'; leaks_count: number | null; leaked_bytes: number | null } {

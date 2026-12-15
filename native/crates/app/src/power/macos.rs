@@ -486,14 +486,31 @@ pub fn set_process_background_throttle(pid: u32, background: bool) {
     }
 }
 
+/// RAII guard that removes the `NSWindowDidChangeOcclusionStateNotification` observer from `NSNotificationCenter`
+/// when the owning `Workbench` drops, preventing per-window observer leaks.
+pub struct WindowOcclusionGuard {
+    observer: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+}
+
+impl Drop for WindowOcclusionGuard {
+    fn drop(&mut self) {
+        let center = NSNotificationCenter::defaultCenter();
+        // SAFETY: `self.observer` is the live Objective-C token returned by `addObserverForName_object_queue_usingBlock`, valid as `&AnyObject`.
+        unsafe {
+            let token: &objc2::runtime::AnyObject = &*(objc2::rc::Retained::as_ptr(&self.observer).cast());
+            center.removeObserver(token);
+        }
+    }
+}
+
 /// Subscribes to `NSWindowDidChangeOcclusionStateNotification` for `window` and reports `true` whenever the window is
 /// completely occluded (covered, minimized, or on another macOS Space).
-pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<bool>) {
-    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
-    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<bool>) -> Option<WindowOcclusionGuard> {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return None };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
     // SAFETY: `appkit.ns_view` is the live NSView backing this GPUI window on the main thread.
     let ns_view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
-    let Some(ns_window) = ns_view.window() else { return };
+    let ns_window = ns_view.window()?;
     let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
         // SAFETY: AppKit delivers the NSNotification with the observed NSWindow as `object` on the main queue.
         let occluded = unsafe {
@@ -518,7 +535,7 @@ pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<boo
             &block,
         )
     };
-    std::mem::forget(observer);
+    Some(WindowOcclusionGuard { observer })
 }
 
 #[cfg(test)]

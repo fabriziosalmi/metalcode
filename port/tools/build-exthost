@@ -52,6 +52,8 @@ const result = await Bun.build({
 	target: 'node',
 	format: 'esm',
 	packages: 'external',
+	minify: true,
+	sourcemap: 'none',
 	outdir: 'out-exthost',
 	plugins: [{
 		name: 'unc-guarded-fs',
@@ -71,3 +73,8 @@ const result = await Bun.build({
 if (!result.success) {
 	throw new AggregateError(result.logs, 'bun build out-exthost failed');
 }
+// Post-startup GC & heap purge on Bun: reclaim transient parsing/module-load memory 1.5s and 5s after boot.
+// `.unref()` ensures these timers never keep the Extension Host process alive during shutdown or tests.
+const bundlePath = 'out-exthost/bootstrap-exthost.js';
+const gcHook = `\n;if(typeof Bun!=="undefined"&&typeof Bun.gc==="function"){for(const ms of[1500,5000]){const t=setTimeout(()=>{try{Bun.gc(true)}catch{}},ms);t.unref?.();}}\n`;
+writeFileSync(bundlePath, readFileSync(bundlePath, 'utf8') + gcHook);
