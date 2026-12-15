@@ -182,7 +182,28 @@ use languages::Languages;
 use theme::load_theme;
 use workbench::Workbench;
 
+fn install_panic_hook() {
+    let default = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            #[cfg(target_os = "macos")]
+            let log_dir = home.join("Library/Logs/RSCode");
+            #[cfg(not(target_os = "macos"))]
+            let log_dir = home.join(".local/state/rscode");
+            if std::fs::create_dir_all(&log_dir).is_ok()
+                && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(log_dir.join("crash.log"))
+            {
+                use std::io::Write;
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(file, "=== RSCode panic ===\n{info}\n{bt}\n");
+            }
+        }
+        default(info);
+    }));
+}
+
 fn main() -> anyhow::Result<()> {
+    install_panic_hook();
     perf::mark("code/didStartMain");
     // electron_main_win.cc: `base::RouteStdioToConsole` unless the CLI started the app with ELECTRON_NO_ATTACH_CONSOLE.
     #[cfg(windows)]
@@ -946,9 +967,35 @@ fn apply_shell_env(force_disable: bool, user_data: &Path) -> Option<String> {
         }
         Some(Err(message)) => {
             eprintln!("[shellEnv] {message}");
+            #[cfg(target_os = "macos")]
+            ensure_macos_fallback_path();
             Some(message)
         }
         None => None,
+    }
+}
+
+/// Ensures standard Homebrew and user binary directories are on PATH when Finder/Dock launch fails to resolve the
+/// login shell environment, so `git` and developer tools still work (#520, #551).
+#[cfg(target_os = "macos")]
+fn ensure_macos_fallback_path() {
+    let current = std::env::var_os("PATH").unwrap_or_default();
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&current).collect();
+    let mut candidates = vec![PathBuf::from("/opt/homebrew/bin"), PathBuf::from("/opt/homebrew/sbin"), PathBuf::from("/usr/local/bin")];
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(home.join(".local/bin"));
+        candidates.push(home.join(".cargo/bin"));
+    }
+    let mut changed = false;
+    for dir in candidates {
+        if dir.is_dir() && !entries.iter().any(|existing| existing == &dir) {
+            entries.push(dir);
+            changed = true;
+        }
+    }
+    if changed && let Ok(joined) = std::env::join_paths(&entries) {
+        // SAFETY: runs inside `apply_shell_env` before the host and UI start; the one other thread (`launch::listen`) reads no environment variable.
+        unsafe { std::env::set_var("PATH", joined) };
     }
 }
 
