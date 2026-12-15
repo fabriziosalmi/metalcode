@@ -46,6 +46,9 @@ pub struct WebviewPanels {
     view_states: Value,
     /// The panel whose `webview/context` menu showed last, where its Cut, Copy and Paste run.
     context_menu_panel: Option<String>,
+    /// The GPUI focus handle seen on the previous `update_webview_panels` call: fallback webviews only release the
+    /// keyboard when GPUI focus changes, not on every redraw while a click into the webview is awaiting `did-focus` (#414).
+    last_gpui_focused: Option<gpui::FocusHandle>,
 }
 
 pub(super) struct WebviewPanel {
@@ -321,7 +324,9 @@ impl Workbench {
         // The modal part covers the grid's webviews.
         let modal = self.modal_group_open().then(|| self.editors.group_tabs(crate::editor::MODAL_GROUP)).and_then(|(editors, active)| active.map(|index| &editors[index]));
         let modal = modal.map(|editor| (editor.document().scheme.clone(), editor.document().path.clone(), editor.model_id));
-        let gpui_focused = window.focused(cx).is_some();
+        let current_gpui_focus = window.focused(cx);
+        let gpui_focus_changed = current_gpui_focus.is_some() && current_gpui_focus != self.webview_panels.last_gpui_focused;
+        self.webview_panels.last_gpui_focused = current_gpui_focus;
         let mut created = Vec::new();
         let mut revived = Vec::new();
         for panel in &mut self.webview_panels.panels {
@@ -339,7 +344,7 @@ impl Workbench {
             panel.covered = !panel.has_element() && (covered || modal.as_ref().is_some_and(|modal| !panel.covers(modal)));
             match (&panel.webview, shown) {
                 (Some(webview), true) if panel.covered => webview.hide(),
-                (Some(webview), true) if gpui_focused => webview.release_keyboard(),
+                (Some(webview), true) if gpui_focus_changed => webview.release_keyboard(),
                 (Some(webview), false) if panel.retain_context_when_hidden => webview.hide(),
                 (Some(_), false) => panel.webview = None,
                 _ => {}
@@ -544,9 +549,14 @@ impl Workbench {
                 if its_menu_open {
                     return;
                 }
-                // An element's view has the keyboard while its focus handle is focused, which the press into it or
-                // `focus_webview_panel` moved there; blurring GPUI would take the keyboard back.
+                // An element's view has the keyboard while its focus handle is focused; sync GPUI's focus handle if
+                // a click or programmatic focus inside the webview didn't move it yet (#414).
                 if panel.has_element() {
+                    if let Some(focus) = panel.webview.as_ref().and_then(|webview| webview.focus_handle(cx))
+                        && !focus.is_focused(window)
+                    {
+                        window.focus(&focus, cx);
+                    }
                     return;
                 }
                 // The webview has the keyboard; GPUI's elements lose the focus, as the iframe's focus blurs them.
