@@ -439,6 +439,8 @@ pub struct Workbench {
     cursor_blink: std::cell::RefCell<editor_view::cursor_blink::CursorBlink>,
     /// True while macOS reports this window is completely occluded (covered, minimized, or on another Space).
     pub(super) window_occluded: bool,
+    /// True while this window currently holds OS focus (`window.is_window_active()`).
+    pub(super) window_active: bool,
     /// True while this window is in Cold Session Freeze (Extension Host stopped, state snapshotted in LZ4).
     pub(super) session_frozen: bool,
     /// Pending debounce timer before freezing an occluded window.
@@ -896,6 +898,7 @@ impl Workbench {
             code_editors: Default::default(),
             cursor_blink: Default::default(),
             window_occluded: false,
+            window_active: true,
             session_frozen: false,
             cold_freeze_timer: None,
             exthost_pid: None,
@@ -1739,6 +1742,48 @@ impl Workbench {
     /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
     /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
     /// empty here, or `nameLong` when it is empty, with the title decorations.
+    /// Schedules Cold Session Freeze after `RSCODE_COLD_FREEZE_SECS` (default 180 s) whenever a window becomes
+    /// unfocused or occluded (disabled in `cfg!(test)` so `gpui::test` never parks on background timers).
+    fn schedule_cold_freeze(&mut self, cx: &mut Context<Self>) {
+        if cfg!(test) || self.session_frozen {
+            return;
+        }
+        let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
+        if freeze_secs == 0 {
+            return;
+        }
+        self.cold_freeze_timer = Some(cx.spawn(async move |workbench, cx| {
+            cx.background_executor().timer(std::time::Duration::from_secs(freeze_secs)).await;
+            let _ = workbench.update(cx, |workbench, cx| {
+                if (!workbench.window_active || workbench.window_occluded) && !workbench.session_frozen {
+                    workbench.freeze_session(cx);
+                }
+            });
+        }));
+    }
+
+    /// Called on `observe_window_activation`: schedules Cold Session Freeze for unfocused background windows
+    /// (including cascaded/tiled windows not 100% occluded) and transparently thaws on focus.
+    pub(super) fn set_window_active_for_freeze(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_active == active {
+            return;
+        }
+        self.window_active = active;
+        if active {
+            self.cold_freeze_timer = None;
+            if self.session_frozen {
+                self.thaw_session(window, cx);
+            } else if let Some(pid) = self.exthost_pid {
+                crate::power::set_process_background_throttle(pid, false);
+            }
+        } else {
+            if let Some(pid) = self.exthost_pid {
+                crate::power::set_process_background_throttle(pid, true);
+            }
+            self.schedule_cold_freeze(cx);
+        }
+    }
+
     /// Suspends non-critical UI timers (0 Hz blink), throttles the window's Extension Host + LSP children via
     /// `PRIO_DARWIN_BG`, schedules Cold Session Freeze on prolonged occlusion, and thaws transparently on focus.
     pub(crate) fn set_window_occluded(&mut self, occluded: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1752,23 +1797,15 @@ impl Workbench {
             }
             *self.cursor_blink.borrow_mut() = Default::default();
             crate::power::release_free_pages();
-            let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
-            if freeze_secs > 0 {
-                self.cold_freeze_timer = Some(cx.spawn(async move |workbench, cx| {
-                    cx.background_executor().timer(std::time::Duration::from_secs(freeze_secs)).await;
-                    let _ = workbench.update(cx, |workbench, cx| {
-                        if workbench.window_occluded && !workbench.session_frozen {
-                            workbench.freeze_session(cx);
-                        }
-                    });
-                }));
-            }
+            self.schedule_cold_freeze(cx);
         } else {
-            self.cold_freeze_timer = None;
-            if self.session_frozen {
-                self.thaw_session(window, cx);
-            } else if let Some(pid) = self.exthost_pid {
-                crate::power::set_process_background_throttle(pid, false);
+            if self.window_active {
+                self.cold_freeze_timer = None;
+                if self.session_frozen {
+                    self.thaw_session(window, cx);
+                } else if let Some(pid) = self.exthost_pid {
+                    crate::power::set_process_background_throttle(pid, false);
+                }
             }
             self.notify_editor_view(cx);
             cx.notify();
