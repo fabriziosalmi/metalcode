@@ -36,6 +36,37 @@ pub struct MainThreadSecretState {
     secrets: Secrets,
 }
 
+/// Secret bytes wrapper that redacts Debug output and zeroes its backing buffer on drop without unsafe code.
+#[derive(Clone, PartialEq, Eq)]
+struct SecretValue(Vec<u8>);
+
+impl SecretValue {
+    fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    fn from_str(value: &str) -> Self {
+        Self(value.as_bytes().to_vec())
+    }
+
+    fn as_str_lossy(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.0)
+    }
+}
+
+impl std::fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretValue(<redacted>)")
+    }
+}
+
+impl Drop for SecretValue {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 enum Secrets {
     #[cfg(target_os = "macos")]
     Keychain(SecKeychain),
@@ -45,7 +76,7 @@ enum Secrets {
     #[cfg(target_os = "windows")]
     CredentialManager { service: String },
     /// Extension tests: application storage is in memory, and so are the secrets kept in it.
-    Memory(BTreeMap<String, String>),
+    Memory(BTreeMap<String, SecretValue>),
 }
 
 impl MainThreadSecretState {
@@ -92,10 +123,10 @@ impl MainThreadSecretState {
         let key = json!({ "extensionId": extension_id, "key": arg(1) });
         let account = key.to_string();
         match method {
-            "$getPassword" => Ok((None, self.get(&account)?.map_or(Reply::Empty, |secret| Reply::Json(Value::String(secret))))),
+            "$getPassword" => Ok((None, self.get(&account)?.map_or(Reply::Empty, |secret| Reply::Json(Value::String(secret.as_str_lossy().into_owned()))))),
             "$setPassword" => {
                 let value = arg(2);
-                if self.get(&account)?.as_deref() == Some(value) {
+                if self.get(&account)?.is_some_and(|existing| existing.as_str_lossy() == value) {
                     return Ok((None, Reply::Empty));
                 }
                 self.set(&account, value)?;
@@ -121,29 +152,29 @@ impl MainThreadSecretState {
         }
     }
 
-    fn get(&self, account: &str) -> Result<Option<String>, KeychainError> {
+    fn get(&self, account: &str) -> Result<Option<SecretValue>, KeychainError> {
         match &self.secrets {
             Secrets::Memory(secrets) => Ok(secrets.get(account).cloned()),
             #[cfg(target_os = "macos")]
             Secrets::Keychain(keychain) => match keychain.find_generic_password(SERVICE, account) {
-                Ok((password, _)) => Ok(Some(String::from_utf8_lossy(&password).into_owned())),
+                Ok((password, _)) => Ok(Some(SecretValue::from_bytes(password.to_vec()))),
                 Err(error) if error.code() == ITEM_NOT_FOUND => Ok(None),
                 Err(error) => Err(error),
             },
             #[cfg(target_os = "linux")]
             Secrets::Keyring(keyring) => {
                 let Some(item) = block_on(keyring.search_items(&[("service", SERVICE), ("account", account)]))?.into_iter().next() else { return Ok(None) };
-                Ok(Some(String::from_utf8_lossy(&block_on(item.secret())?).into_owned()))
+                Ok(Some(SecretValue::from_bytes(block_on(item.secret())?.to_vec())))
             }
             #[cfg(target_os = "windows")]
-            Secrets::CredentialManager { service } => windows::get(service, account),
+            Secrets::CredentialManager { service } => windows::get(service, account).map(|opt| opt.map(|s| SecretValue::from_str(&s))),
         }
     }
 
     fn set(&mut self, account: &str, value: &str) -> Result<(), KeychainError> {
         match &mut self.secrets {
             Secrets::Memory(secrets) => {
-                secrets.insert(account.to_owned(), value.to_owned());
+                secrets.insert(account.to_owned(), SecretValue::from_str(value));
                 Ok(())
             }
             #[cfg(target_os = "macos")]
