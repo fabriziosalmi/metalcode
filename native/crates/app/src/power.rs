@@ -17,7 +17,22 @@ pub use linux::{animations_disabled, on_battery_power, system_idle_time, thermal
 #[cfg(target_os = "macos")]
 use macos::{Assertion, create_assertion, release_assertion, screen_locked};
 #[cfg(target_os = "macos")]
-pub use macos::{on_battery_power, system_idle_time, thermal_state, watch, watch_accessibility_display};
+pub use macos::{on_battery_power, release_free_pages, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryPressure {
+    Warning,
+    Critical,
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn release_free_pages() {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn watch_memory_pressure(_events: futures::channel::mpsc::UnboundedSender<MemoryPressure>) {}
+
+#[cfg(not(target_os = "macos"))]
+pub fn watch_window_occlusion(_window: &gpui::Window, _events: futures::channel::mpsc::UnboundedSender<bool>) {}
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]

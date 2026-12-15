@@ -437,6 +437,8 @@ pub struct Workbench {
     minimap: minimap_view::Minimap,
     code_editors: code_editors::CodeEditors,
     cursor_blink: std::cell::RefCell<editor_view::cursor_blink::CursorBlink>,
+    /// True while macOS reports this window is completely occluded (covered, minimized, or on another Space).
+    pub(super) window_occluded: bool,
     unicode_highlight: unicode_highlight::UnicodeHighlight,
     unusual_line_terminators: unusual_line_terminators::UnusualLineTerminators,
     auto_save: auto_save::AutoSave,
@@ -887,6 +889,7 @@ impl Workbench {
             minimap: Default::default(),
             code_editors: Default::default(),
             cursor_blink: Default::default(),
+            window_occluded: false,
             unicode_highlight: Default::default(),
             unusual_line_terminators: Default::default(),
             auto_save: Default::default(),
@@ -1727,6 +1730,33 @@ impl Workbench {
     /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
     /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
     /// empty here, or `nameLong` when it is empty, with the title decorations.
+    /// Suspends non-critical UI timers (0 Hz blink) and relieves free Darwin malloc pages when occluded.
+    pub(crate) fn set_window_occluded(&mut self, occluded: bool, cx: &mut Context<Self>) {
+        if self.window_occluded == occluded {
+            return;
+        }
+        self.window_occluded = occluded;
+        if occluded {
+            *self.cursor_blink.borrow_mut() = Default::default();
+            crate::power::release_free_pages();
+        } else {
+            self.notify_editor_view(cx);
+            cx.notify();
+        }
+    }
+
+    /// Responds to macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (WARN / CRITICAL) by shedding non-visible caches
+    /// and returning free pages to the kernel via `MADV_FREE_REUSABLE`.
+    pub(crate) fn handle_memory_pressure(&mut self, critical: bool, _cx: &mut Context<Self>) {
+        if critical || self.window_occluded {
+            *self.cursor_blink.borrow_mut() = Default::default();
+            if let Some(folder) = &self.folder {
+                folder.clear_caches();
+            }
+        }
+        crate::power::release_free_pages();
+    }
+
     pub(crate) fn window_title(&self) -> String {
         let root_name = self.workspace().map(Workspace::label).unwrap_or_default();
         let active_editor = self.editors.active().map(|editor| self.editor_name(editor)).unwrap_or_default();

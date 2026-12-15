@@ -120,7 +120,7 @@ impl Workbench {
         // A screenshot draws the cursor as ref-screenshot's `editor.cursorBlinking: solid` does.
         // viewCursors.ts `_getCursorBlinking`: a read-only editor's cursor is solid.
         let readonly = self.active_editor_readonly().is_some();
-        let Some(style) = style.filter(|_| !self.input_carets_hidden && !readonly) else {
+        let Some(style) = style.filter(|_| !self.input_carets_hidden && !readonly && !self.window_occluded) else {
             *blink = CursorBlink::default();
             return Some(SOLID);
         };
@@ -164,6 +164,10 @@ impl Workbench {
             loop {
                 cx.background_executor().timer(BLINK_INTERVAL).await;
                 let running = workbench.update(cx, |workbench, cx| {
+                    if workbench.window_occluded {
+                        *workbench.cursor_blink.borrow_mut() = CursorBlink::default();
+                        return false;
+                    }
                     let mut blink = workbench.cursor_blink.borrow_mut();
                     if !std::mem::take(&mut blink.drawn) {
                         blink.key = None;

@@ -23,11 +23,30 @@ pub enum Launch {
 }
 
 /// environmentMainService.ts `mainIPCHandle`: ipc.net.ts `createStaticIPCHandle(userDataPath, 'main', version)`.
+/// On Unix, macOS limits `sockaddr_un.sun_path` to 104 bytes (`SUN_LEN`). When `<user data>/<version>-main.sock`
+/// would exceed 96 bytes (e.g. under `$TMPDIR` or deep profile paths), fall back to a short deterministic path in
+/// `/tmp` keyed by UID and a SHA-256 hash of `user_data` so single-process multi-window handoff never fails silently.
 pub fn socket_path(user_data: &Path) -> PathBuf {
     if cfg!(windows) {
         return windows_pipe_name(user_data, &crate::VERSION);
     }
-    user_data.join(format!("{}-main.sock", *crate::VERSION))
+    let direct = user_data.join(format!("{}-main.sock", *crate::VERSION));
+    #[cfg(unix)]
+    if direct.as_os_str().len() > 96 {
+        return unix_short_socket_path(user_data, &crate::VERSION);
+    }
+    direct
+}
+
+#[cfg(unix)]
+fn unix_short_socket_path(user_data: &Path, version: &str) -> PathBuf {
+    use sha2::Digest;
+    let canonical = std::fs::canonicalize(user_data).unwrap_or_else(|_| user_data.to_path_buf());
+    let scope = sha2::Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let scope: String = scope[..6].iter().map(|byte| format!("{byte:02x}")).collect();
+    let uid = std::env::var("UID").ok().unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "u".into()));
+    let uid: String = uid.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    PathBuf::from(format!("/tmp/rscode-{uid}-{scope}-{version}.sock"))
 }
 
 /// `createStaticIPCHandle` on Windows: the first 8 hex digits of the user data path's SHA-256.
@@ -74,6 +93,11 @@ pub fn request_main_diagnostics(socket: &Path) -> Option<crate::diagnostics::Mai
 pub fn listen(socket: &Path) -> Option<UnboundedReceiver<Launch>> {
     #[cfg_attr(unix, expect(unused_mut, reason = "accept takes &mut on Windows"))]
     let mut listener = Listener::bind(socket).inspect_err(|error| eprintln!("[launch] listening on {}: {error}", socket.display())).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(socket, std::fs::Permissions::from_mode(0o600));
+    }
     let (sender, receiver) = unbounded();
     std::thread::Builder::new()
         .name("launch".into())
@@ -180,6 +204,22 @@ mod tests {
         reply.send(crate::diagnostics::MainDiagnostics { main_pid: 7, ..Default::default() }).unwrap();
         assert_eq!(request.join().unwrap().map(|info| info.main_pid), Some(7));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn long_user_data_path_uses_short_unix_socket_under_sun_len() {
+        let dir = std::env::temp_dir().join(format!("rscode-long-userdata-{}-{}", std::process::id(), "a".repeat(90)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = socket_path(&dir);
+        assert!(socket.as_os_str().len() <= 96, "socket path {} must fit under macOS SUN_LEN", socket.display());
+        let mut launches = listen(&socket).expect("listen must bind short socket");
+        let args = vec!["rscode".to_owned(), "--new-window".to_owned(), "/tmp".to_owned()];
+        assert!(send_to_running_instance(&socket, &args, Path::new("/tmp")));
+        let Some(Launch::Open { args: sent, .. }) = futures::executor::block_on(launches.next()) else { panic!("an open launch") };
+        assert_eq!(sent, args);
+        let _ = std::fs::remove_file(&socket);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// diagnosticsMainService.ts `getMainDiagnostics`: each window with its title and folders.

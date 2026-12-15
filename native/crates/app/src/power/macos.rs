@@ -11,8 +11,9 @@ use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use futures::channel::mpsc::UnboundedSender;
-use objc2_app_kit::{NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification, NSWorkspaceWillSleepNotification};
+use objc2_app_kit::{NSView, NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification, NSWorkspaceWillSleepNotification};
 use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSOperationQueue, NSProcessInfo, NSProcessInfoThermalStateDidChangeNotification, NSString};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
 
 use super::{PowerEvent, thermal_state_name};
@@ -43,7 +44,16 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn notify_register_dispatch(name: *const std::ffi::c_char, token: *mut i32, queue: *const std::ffi::c_void, handler: &block2::DynBlock<dyn Fn(i32)>) -> u32;
     static _dispatch_main_q: std::ffi::c_void;
+    static _dispatch_source_type_memorypressure: std::ffi::c_void;
+    fn dispatch_source_create(kind: *const std::ffi::c_void, handle: usize, mask: usize, queue: *const std::ffi::c_void) -> *mut std::ffi::c_void;
+    fn dispatch_source_set_event_handler(source: *mut std::ffi::c_void, handler: &block2::DynBlock<dyn Fn()>);
+    fn dispatch_source_get_data(source: *mut std::ffi::c_void) -> usize;
+    fn dispatch_resume(object: *mut std::ffi::c_void);
+    fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
 }
+
+const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
+const DISPATCH_MEMORYPRESSURE_CRITICAL: usize = 0x4;
 
 /// kCGEventSourceStateCombinedSessionState and kCGAnyInputEventType.
 const COMBINED_SESSION_STATE: i32 = 0;
@@ -187,4 +197,80 @@ extern "C" fn power_sources_changed(_: *mut std::ffi::c_void) {
     }
     *last = Some(on_battery);
     send(("$onDidChangeOnBatteryPower", vec![json!(on_battery)]));
+}
+
+/// Asks Darwin `libmalloc` to return free pages across all malloc zones to the kernel via `MADV_FREE_REUSABLE`,
+/// immediately lowering the process's physical footprint seen by Jetsam without immediate zero-fill cost.
+pub fn release_free_pages() {
+    // SAFETY: passing NULL relieves all default/registered malloc zones; goal 0 relieves all free pages. Thread-safe.
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+/// Registers a GCD `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` listener on the main queue for WARN and CRITICAL events.
+/// Releases free libmalloc pages immediately and forwards the pressure level to the workbench.
+pub fn watch_memory_pressure(events: UnboundedSender<super::MemoryPressure>) {
+    // SAFETY: `_dispatch_source_type_memorypressure` and `_dispatch_main_q` are libSystem statics; the source lives
+    // for the lifetime of the app and libdispatch copies the handler block.
+    unsafe {
+        let source = dispatch_source_create(
+            &_dispatch_source_type_memorypressure as *const _,
+            0,
+            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+            &_dispatch_main_q as *const _,
+        );
+        if source.is_null() {
+            return;
+        }
+        let source_addr = source as usize;
+        let handler = RcBlock::new(move || {
+            release_free_pages();
+            // SAFETY: `source_addr` is the live dispatch source created above; called on the main queue.
+            let flags = dispatch_source_get_data(source_addr as *mut std::ffi::c_void);
+            let level = if flags & DISPATCH_MEMORYPRESSURE_CRITICAL != 0 {
+                super::MemoryPressure::Critical
+            } else {
+                super::MemoryPressure::Warning
+            };
+            let _ = events.unbounded_send(level);
+        });
+        dispatch_source_set_event_handler(source, &handler);
+        dispatch_resume(source);
+    }
+}
+
+/// Subscribes to `NSWindowDidChangeOcclusionStateNotification` for `window` and reports `true` whenever the window is
+/// completely occluded (covered, minimized, or on another macOS Space).
+pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<bool>) {
+    let Ok(handle) = HasWindowHandle::window_handle(window) else { return };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return };
+    // SAFETY: `appkit.ns_view` is the live NSView backing this GPUI window on the main thread.
+    let ns_view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
+    let Some(ns_window) = ns_view.window() else { return };
+    let block = RcBlock::new(move |notification: NonNull<NSNotification>| {
+        // SAFETY: AppKit delivers the NSNotification with the observed NSWindow as `object` on the main queue.
+        let occluded = unsafe {
+            notification
+                .as_ref()
+                .object()
+                .and_then(|obj| obj.downcast::<objc2_app_kit::NSWindow>().ok())
+                .is_some_and(|win| !win.occlusionState().contains(NSWindowOcclusionState::Visible))
+        };
+        if occluded {
+            release_free_pages();
+        }
+        let _ = events.unbounded_send(occluded);
+    });
+    let center = NSNotificationCenter::defaultCenter();
+    // SAFETY: `NSWindowDidChangeOcclusionStateNotification` is an AppKit constant; `ns_window` is alive; the center copies the block.
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(
+            Some(NSWindowDidChangeOcclusionStateNotification),
+            Some(&*ns_window),
+            Some(&NSOperationQueue::mainQueue()),
+            &block,
+        )
+    };
+    std::mem::forget(observer);
 }

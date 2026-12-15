@@ -200,6 +200,16 @@ impl FileTree {
 
     /// `AsyncDataTree.getViewState` with explorerModel.ts `getId` (`<root URI>::<resource URI>`), as
     /// `ExplorerView.storeTreeViewState` writes it.
+    /// Drops cached directory entries and children to reclaim memory under OS memory pressure.
+    pub fn clear_caches(&self) {
+        let mut entries = self.entries_cache.borrow_mut();
+        entries.clear();
+        entries.shrink_to_fit();
+        let mut children = self.children_cache.borrow_mut();
+        children.clear();
+        children.shrink_to_fit();
+    }
+
     pub fn view_state(&self, scroll_top: f32) -> Value {
         let id = |path: &PathBuf| {
             let root = self.workspace.folder_of(path).map_or(path.as_path(), |folder| folder.fs_path());

@@ -330,6 +330,22 @@ fn main() -> anyhow::Result<()> {
     application.run(move |cx: &mut App| {
         perf::mark("code/mainAppReady");
         workbench::accessibility::watch_assistive_apps(cx);
+        {
+            let (pressure_tx, mut pressure_rx) = futures::channel::mpsc::unbounded();
+            power::watch_memory_pressure(pressure_tx);
+            cx.spawn(async move |cx| {
+                while let Some(level) = futures::StreamExt::next(&mut pressure_rx).await {
+                    let critical = level == power::MemoryPressure::Critical;
+                    let _ = cx.update(|cx| {
+                        for handle in cx.windows().into_iter().filter_map(|h| h.downcast::<Workbench>()) {
+                            let _ = handle.update(cx, |workbench, _, cx| workbench.handle_memory_pressure(critical, cx));
+                        }
+                        power::release_free_pages();
+                    });
+                }
+            })
+            .detach();
+        }
         #[cfg(target_os = "linux")]
         webview::pump_gtk(cx);
         // app.ts `macOpenFiles`: AppKit sends the launch's documents before `applicationDidFinishLaunching:`; they take the
@@ -604,6 +620,16 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 perf::mark("code/didCreateWorkbench");
                 perf::mark("code/didCreateWorkbenchContributions/2");
                 cx.observe_window_appearance(window, |workbench, _, cx| workbench.host_color_scheme_changed(cx)).detach();
+                {
+                    let (occluded_tx, mut occluded_rx) = futures::channel::mpsc::unbounded();
+                    power::watch_window_occlusion(window, occluded_tx);
+                    cx.spawn(async move |workbench, cx| {
+                        while let Some(occluded) = futures::StreamExt::next(&mut occluded_rx).await {
+                            let _ = workbench.update(cx, |workbench, cx| workbench.set_window_occluded(occluded, cx));
+                        }
+                    })
+                    .detach();
+                }
                 workbench::title_bar_style::refresh_on_decorations_change(window);
                 workbench.sync_app_icon();
                 workbench.apply_proxy_settings();

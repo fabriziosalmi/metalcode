@@ -4,7 +4,7 @@
 //! (the host page files and `https://*.vscode-resource.vscode-cdn.net` resources, other https through NSURLSession),
 //! and a WKScriptMessageHandler stands in for the window `message` event that hands the host the MessagePort.
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
 use std::ptr::NonNull;
 use std::rc::Rc;
@@ -17,7 +17,9 @@ use objc2::runtime::{AnyClass, Bool, Imp, NSObject, NSObjectProtocol, ProtocolOb
 use objc2::{AnyThread, ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{NSView, NSWindow};
 use objc2_foundation::{NSData, NSDictionary, NSError, NSHTTPURLResponse, NSObjectNSKeyValueCoding, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURLResponse, NSURLSession, NSURLSessionConfiguration};
-use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration};
+#[expect(deprecated, reason = "consolidate all WKWebViews onto one shared WKProcessPool across supported macOS versions")]
+use objc2_web_kit::WKProcessPool;
+use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{BRIDGE_SCRIPT, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview};
@@ -83,6 +85,7 @@ impl Native {
             return;
         }
         self.release_keyboard();
+        set_media_suspended(&self.view, true);
         self.view.setHidden(true);
     }
 
@@ -166,20 +169,67 @@ impl Native {
     }
 }
 
+/// Shared WKProcessPool and non-persistent WKWebsiteDataStore across all WKWebViews in the process so WebKit
+/// consolidates WebContent/Networking/GPU helper processes instead of spawning an isolated pool per panel.
+#[expect(deprecated, reason = "consolidate all WKWebViews onto one shared WKProcessPool across supported macOS versions")]
+fn shared_process_pool(mtm: MainThreadMarker) -> Retained<WKProcessPool> {
+    thread_local! {
+        static POOL: OnceCell<Retained<WKProcessPool>> = const { OnceCell::new() };
+    }
+    POOL.with(|cell| {
+        cell.get_or_init(|| {
+            // SAFETY: `mtm` proves the main thread; WKProcessPoolPrivate.h `_registerURLSchemeAsSecure:` exists since macOS 10.13+.
+            unsafe {
+                let pool = WKProcessPool::new(mtm);
+                let _: () = msg_send![&*pool, _registerURLSchemeAsSecure: &*NSString::from_str("http")];
+                pool
+            }
+        })
+        .clone()
+    })
+}
+
+fn shared_data_store(mtm: MainThreadMarker) -> Retained<WKWebsiteDataStore> {
+    thread_local! {
+        static STORE: OnceCell<Retained<WKWebsiteDataStore>> = const { OnceCell::new() };
+    }
+    STORE.with(|cell| {
+        cell.get_or_init(|| {
+            // SAFETY: `mtm` proves the main thread; `nonPersistentDataStore` avoids disk caches and reduces WebKit helper footprint.
+            unsafe { WKWebsiteDataStore::nonPersistentDataStore(mtm) }
+        })
+        .clone()
+    })
+}
+
+fn set_media_suspended(view: &NSObject, suspended: bool) {
+    if !view.respondsToSelector(sel!(setAllMediaPlaybackSuspended:completionHandler:)) {
+        return;
+    }
+    let nil = std::ptr::null::<objc2::runtime::AnyObject>();
+    // SAFETY: `respondsToSelector:` confirmed `setAllMediaPlaybackSuspended:completionHandler:` (macOS 12+); main thread; nil completion handler is permitted.
+    unsafe {
+        let _: () = msg_send![view, setAllMediaPlaybackSuspended: suspended, completionHandler: nil];
+    }
+}
+
 /// A WKWebView loading `url`, with the scheme and message handlers that answer it.
 fn web_view(resources: Rc<Resources>, url: String) -> View {
     let mtm = MainThreadMarker::new().expect("webviews live on the main thread");
     allow_https_scheme_handler();
     // SAFETY: `mtm` proves the main thread, where WebKit objects are made.
     let configuration = unsafe { WKWebViewConfiguration::new(mtm) };
+    let pool = shared_process_pool(mtm);
+    let data_store = shared_data_store(mtm);
+    // SAFETY: main thread; configuration retains the shared process pool and non-persistent data store.
+    #[expect(deprecated, reason = "consolidate all WKWebViews onto one shared WKProcessPool across supported macOS versions")]
+    unsafe {
+        configuration.setProcessPool(&pool);
+        configuration.setWebsiteDataStore(&data_store);
+    }
     let handler = SchemeHandler::new(mtm, SchemeState { resources: resources.clone(), tasks: RefCell::default(), session: OnceLock::new() });
     // SAFETY: allow_https_scheme_handler ran, so WebKit takes a handler for https instead of raising; the configuration retains `handler`.
     unsafe { configuration.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*handler)), &NSString::from_str("https")) };
-    // SAFETY: WKProcessPoolPrivate.h, macOS 10.13+. HTTP_LOOPBACK_ONLY_RULES keep http to loopback.
-    unsafe {
-        let pool: *mut objc2::runtime::AnyObject = msg_send![&*configuration, processPool];
-        let _: () = msg_send![pool, _registerURLSchemeAsSecure: &*NSString::from_str("http")];
-    }
     // A frame goes fullscreen only with its `allow=fullscreen` (`WebviewOptions.allowFullscreen`, index.html), as in
     // Electron, where element fullscreen is on; WebKit's default is off.
     // SAFETY: main thread; `preferences` is the configuration's, and the setter exists from macOS 12.3 (the app needs 13.0).
@@ -238,6 +288,9 @@ fn set_inspectable(view: &NSObject) {
 
 impl Drop for Native {
     fn drop(&mut self) {
+        // SAFETY: the view is alive in its own drop, on the main thread; stopping loads releases WebContent buffers immediately.
+        unsafe { self.view.stopLoading() };
+        set_media_suspended(&self.view, true);
         // SAFETY: the view is alive in its own drop, on the main thread.
         let content = unsafe { self.view.configuration().userContentController() };
         // SAFETY: removing a handler name is valid whether or not it is still registered.
@@ -261,6 +314,7 @@ pub fn place(view: &NSView, window: &Window, bounds: Bounds<Pixels>, _cx: &mut A
         view.setFrame(frame);
     }
     if view.isHidden() {
+        set_media_suspended(view, false);
         view.setHidden(false);
     }
 }
