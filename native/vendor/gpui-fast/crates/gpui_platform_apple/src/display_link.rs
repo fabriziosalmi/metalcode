@@ -101,13 +101,14 @@ impl DisplayLink {
         create: impl FnOnce(&AnyObject, Sel) -> Retained<CADisplayLink>,
     ) -> Retained<CADisplayLink> {
         let link = create(target, sel!(displayLinkFired:));
-        // Adaptive ProMotion frame pacing (macOS 14+): allow 30–120 Hz with 60 Hz preferred for typing/UI,
-        // scaling up to 120 Hz on active scroll/gesture bursts and 0 Hz when paused.
+        // ProMotion 120 Hz pacing (macOS 14+): GPUI pauses the CADisplayLink when idle (0 Hz), so
+        // requesting 120 Hz preferred while active keeps live window resize, drag, and scrolling silky-smooth
+        // with zero idle cost.
         if link.respondsToSelector(sel!(setPreferredFrameRateRange:)) {
             let range = objc2_quartz_core::CAFrameRateRange {
-                minimum: 30.0,
+                minimum: 60.0,
                 maximum: 120.0,
-                preferred: 60.0,
+                preferred: 120.0,
             };
             link.setPreferredFrameRateRange(range);
         }
