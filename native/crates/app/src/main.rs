@@ -62,6 +62,7 @@ mod language_feature_debounce;
 mod language_features;
 mod languages;
 mod launch;
+mod mach_purgable;
 mod diagnostics;
 mod list_tree;
 mod link_computer;
@@ -627,9 +628,9 @@ pub(crate) fn open_window(request: WindowRequest, cx: &mut App) -> anyhow::Resul
                 {
                     let (occluded_tx, mut occluded_rx) = futures::channel::mpsc::unbounded();
                     power::watch_window_occlusion(window, occluded_tx);
-                    cx.spawn(async move |workbench, cx| {
+                    cx.spawn_in(window, async move |workbench, cx| {
                         while let Some(occluded) = futures::StreamExt::next(&mut occluded_rx).await {
-                            let _ = workbench.update(cx, |workbench, cx| workbench.set_window_occluded(occluded, cx));
+                            let _ = workbench.update_in(cx, |workbench, window, cx| workbench.set_window_occluded(occluded, window, cx));
                         }
                     })
                     .detach();

@@ -439,6 +439,10 @@ pub struct Workbench {
     cursor_blink: std::cell::RefCell<editor_view::cursor_blink::CursorBlink>,
     /// True while macOS reports this window is completely occluded (covered, minimized, or on another Space).
     pub(super) window_occluded: bool,
+    /// True while this window is in Cold Session Freeze (Extension Host stopped, state snapshotted in LZ4).
+    pub(super) session_frozen: bool,
+    /// Pending debounce timer before freezing an occluded window.
+    cold_freeze_timer: Option<gpui::Task<()>>,
     /// PID of this window's running Extension Host process, used for `PRIO_DARWIN_BG` throttling when occluded.
     pub(crate) exthost_pid: Option<u32>,
     unicode_highlight: unicode_highlight::UnicodeHighlight,
@@ -892,6 +896,8 @@ impl Workbench {
             code_editors: Default::default(),
             cursor_blink: Default::default(),
             window_occluded: false,
+            session_frozen: false,
+            cold_freeze_timer: None,
             exthost_pid: None,
             unicode_highlight: Default::default(),
             unusual_line_terminators: Default::default(),
@@ -1734,22 +1740,77 @@ impl Workbench {
     /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
     /// empty here, or `nameLong` when it is empty, with the title decorations.
     /// Suspends non-critical UI timers (0 Hz blink), throttles the window's Extension Host + LSP children via
-    /// `PRIO_DARWIN_BG`, and relieves free Darwin malloc pages when occluded.
-    pub(crate) fn set_window_occluded(&mut self, occluded: bool, cx: &mut Context<Self>) {
+    /// `PRIO_DARWIN_BG`, schedules Cold Session Freeze on prolonged occlusion, and thaws transparently on focus.
+    pub(crate) fn set_window_occluded(&mut self, occluded: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_occluded == occluded {
             return;
         }
         self.window_occluded = occluded;
-        if let Some(pid) = self.exthost_pid {
-            crate::power::set_process_background_throttle(pid, occluded);
-        }
         if occluded {
+            if let Some(pid) = self.exthost_pid {
+                crate::power::set_process_background_throttle(pid, true);
+            }
             *self.cursor_blink.borrow_mut() = Default::default();
             crate::power::release_free_pages();
+            let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
+            if freeze_secs > 0 {
+                self.cold_freeze_timer = Some(cx.spawn(async move |workbench, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_secs(freeze_secs)).await;
+                    let _ = workbench.update(cx, |workbench, cx| {
+                        if workbench.window_occluded && !workbench.session_frozen {
+                            workbench.freeze_session(cx);
+                        }
+                    });
+                }));
+            }
         } else {
+            self.cold_freeze_timer = None;
+            if self.session_frozen {
+                self.thaw_session(window, cx);
+            } else if let Some(pid) = self.exthost_pid {
+                crate::power::set_process_background_throttle(pid, false);
+            }
             self.notify_editor_view(cx);
             cx.notify();
         }
+    }
+
+    /// Cold Session Freeze: snapshots lightweight session state to an Apple `libcompression` LZ4 file on APFS,
+    /// clears explorer caches, cleanly stops this window's Bun Extension Host, and relieves Darwin malloc pages.
+    pub(crate) fn freeze_session(&mut self, cx: &mut Context<Self>) {
+        if self.session_frozen || !self.terminal_view.instances.is_empty() {
+            return;
+        }
+        let open_paths: Vec<String> = self.editors.all_editors().map(|e| e.document().path.display().to_string()).collect();
+        let workspace_path = self.workspace().and_then(|w| w.folders.first()).map(|f| f.name.clone());
+        let snapshot = serde_json::json!({ "workspace": workspace_path, "openEditors": open_paths }).to_string();
+        if let Some(user_data) = crate::workbench::command_line::USER_DATA.get() {
+            let dir = user_data.join("CachedData/frozen-sessions");
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let id = workspace_path.as_deref().unwrap_or("empty");
+                let hash = format!("{:x}", id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
+                let path = dir.join(format!("session-{hash}.lz4"));
+                if let Some(compressed) = crate::power::lz4_compress(snapshot.as_bytes()) {
+                    let _ = std::fs::write(path, compressed);
+                }
+            }
+        }
+        if let Some(folder) = &self.folder {
+            folder.clear_caches();
+        }
+        self.stop_extension_host(cx);
+        self.exthost_pid = None;
+        self.session_frozen = true;
+        crate::power::release_free_pages();
+    }
+
+    /// Transparently wakes a frozen session when the user returns to the window.
+    pub(crate) fn thaw_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.session_frozen {
+            return;
+        }
+        self.session_frozen = false;
+        self.start_extension_hosts(window, cx);
     }
 
     /// Responds to macOS `DISPATCH_SOURCE_TYPE_MEMORYPRESSURE` (WARN / CRITICAL) by shedding non-visible caches

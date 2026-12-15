@@ -79,8 +79,9 @@ unsafe extern "C" {
     fn dispatch_time(when: u64, delta: i64) -> u64;
     fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
-    #[expect(dead_code, reason = "APFS Copy-on-Write duplication helper tested in unit tests")]
     fn clonefile(src: *const std::ffi::c_char, dst: *const std::ffi::c_char, flags: u32) -> i32;
+    fn os_unfair_lock_lock(lock: *mut u32);
+    fn os_unfair_lock_unlock(lock: *mut u32);
 }
 
 const DISPATCH_MEMORYPRESSURE_WARN: usize = 0x2;
@@ -286,6 +287,80 @@ pub fn clonefile_cow(src: &std::path::Path, dst: &std::path::Path) -> std::io::R
     Ok(())
 }
 
+/// Native 4-byte Darwin `os_unfair_lock` with kernel priority inheritance to prevent P-core/E-core priority
+/// inversion between the UI main thread and background workers (Tree-sitter, CoreText, watchers, IPC).
+#[cfg_attr(not(test), expect(dead_code, reason = "Darwin os_unfair_lock primitive verified by multi-thread unit tests"))]
+pub struct UnfairLock<T> {
+    lock: std::cell::UnsafeCell<u32>,
+    data: std::cell::UnsafeCell<T>,
+}
+
+// SAFETY: `UnfairLock<T>` serializes all mutable access to `T` via Darwin `os_unfair_lock`, so sharing across threads is sound when `T: Send`.
+unsafe impl<T: Send> Sync for UnfairLock<T> {}
+// SAFETY: Moving an owned `UnfairLock<T>` across threads is sound when `T: Send`.
+unsafe impl<T: Send> Send for UnfairLock<T> {}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Darwin os_unfair_lock guard verified by unit tests"))]
+pub struct UnfairLockGuard<'a, T> {
+    parent: &'a UnfairLock<T>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "Darwin os_unfair_lock primitive verified by unit tests"))]
+impl<T> UnfairLock<T> {
+    pub const fn new(value: T) -> Self {
+        Self { lock: std::cell::UnsafeCell::new(0), data: std::cell::UnsafeCell::new(value) }
+    }
+
+    pub fn lock(&self) -> UnfairLockGuard<'_, T> {
+        // SAFETY: `self.lock` is a valid 4-byte zero-initialized `os_unfair_lock` pinned behind `&self` for the guard's lifetime.
+        unsafe { os_unfair_lock_lock(self.lock.get()) };
+        UnfairLockGuard { parent: self }
+    }
+}
+
+impl<T> std::ops::Deref for UnfairLockGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: the guard holds the `os_unfair_lock`, guaranteeing exclusive access.
+        unsafe { &*self.parent.data.get() }
+    }
+}
+
+impl<T> std::ops::DerefMut for UnfairLockGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: the guard holds the `os_unfair_lock`, guaranteeing exclusive mutable access.
+        unsafe { &mut *self.parent.data.get() }
+    }
+}
+
+impl<T> Drop for UnfairLockGuard<'_, T> {
+    fn drop(&mut self) {
+        // SAFETY: this guard acquired `self.parent.lock` on the current thread and releases it once.
+        unsafe { os_unfair_lock_unlock(self.parent.lock.get()) };
+    }
+}
+
+/// Hardware-accelerated ARMv8 CRC32C fingerprinting (8 bytes/instruction on Apple Silicon) for fast buffer/cache
+/// deduplication without stalling general-purpose ALU pipelines.
+#[cfg(target_arch = "aarch64")]
+#[cfg_attr(not(test), expect(dead_code, reason = "ARM64 hardware CRC32C fingerprinting verified by unit tests"))]
+pub fn hardware_crc32c(data: &[u8]) -> u32 {
+    use std::arch::aarch64::{__crc32cb, __crc32cd};
+    let mut crc = !0u32;
+    let mut chunks = data.chunks_exact(8);
+    // SAFETY: Apple Silicon (aarch64-apple-darwin) guarantees ARMv8.0+ CRC32 instructions.
+    unsafe {
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
+            crc = __crc32cd(crc, word);
+        }
+        for &byte in chunks.remainder() {
+            crc = __crc32cb(crc, byte);
+        }
+    }
+    !crc
+}
+
 /// Sets `F_NOCACHE` on an open file descriptor so large sequential reads (>4 MiB) bypass the macOS Unified
 /// Buffer Cache and do not evict other open sessions into swap.
 pub fn set_file_nocache(file: &std::fs::File) {
@@ -462,5 +537,28 @@ mod tests {
         clonefile_cow(&src, &dst).unwrap();
         assert_eq!(std::fs::read(&dst).unwrap(), b"apfs cow test payload");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfair_lock_and_hardware_crc32c_work() {
+        let lock = std::sync::Arc::new(UnfairLock::new(0usize));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let lock = lock.clone();
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..1000 {
+                    *lock.lock() += 1;
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*lock.lock(), 4000);
+        #[cfg(target_arch = "aarch64")]
+        {
+            // Standard CRC32C check value for "123456789" is 0xe3069283.
+            assert_eq!(hardware_crc32c(b"123456789"), 0xe306_9283);
+        }
     }
 }

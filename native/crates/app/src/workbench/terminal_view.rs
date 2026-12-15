@@ -905,9 +905,19 @@ impl Workbench {
             return;
         }
         cx.spawn_in(window, async move |workbench, cx| {
+            const MAX_BATCH_BYTES: usize = 256 * 1024;
             while let Some(event) = receiver.next().await {
+                let mut batch_bytes = match &event {
+                    PtyEvent::Data(bytes) => bytes.len(),
+                    PtyEvent::Exit(_) => 0,
+                };
                 let mut events = vec![event];
-                while let Ok(event) = receiver.try_recv() {
+                while batch_bytes < MAX_BATCH_BYTES
+                    && let Ok(event) = receiver.try_recv()
+                {
+                    if let PtyEvent::Data(bytes) = &event {
+                        batch_bytes += bytes.len();
+                    }
                     events.push(event);
                 }
                 let handled = workbench.update_in(cx, |workbench, window, cx| workbench.terminal_events(id, events, window, cx));
@@ -921,10 +931,12 @@ impl Workbench {
 
     /// Returns false once the instance is gone.
     fn terminal_events(&mut self, id: u32, events: Vec<PtyEvent>, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let occluded = self.window_occluded;
         for event in events {
             match event {
                 PtyEvent::Data(bytes) => {
-                    if self.terminal_data(id, &bytes, window, cx) {
+                    // During a log flood on an occluded window, update VT state without triggering suggest/UI redraws.
+                    if self.terminal_data(id, &bytes, window, cx) && !occluded {
                         self.sync_terminal_suggest(id, window, cx);
                     }
                 }
