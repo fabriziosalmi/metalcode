@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use futures::StreamExt;
-use futures::channel::mpsc::UnboundedReceiver;
+use futures::channel::mpsc::Receiver;
 use futures::channel::oneshot;
 use ghostty_vt::{Config, CursorShape, CursorStyle, Scroll, SelectionType, Side, TermMode};
 use gpui::{Bounds, ClipboardItem, Context, Div, FocusHandle, FontWeight, Keystroke, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Size, Window, canvas, div, prelude::*, px};
@@ -899,7 +899,7 @@ impl Workbench {
     }
 
     /// The PTY's output reaches the instance in the order it was read; the exit follows the last read.
-    fn pump_terminal_events(&mut self, id: u32, mut receiver: UnboundedReceiver<PtyEvent>, window: &mut Window, cx: &mut Context<Self>) {
+    fn pump_terminal_events(&mut self, id: u32, mut receiver: Receiver<PtyEvent>, window: &mut Window, cx: &mut Context<Self>) {
         // The pty-read thread would wake this task off the test scheduler's thread, which aborts `cargo test`.
         if cfg!(test) {
             return;

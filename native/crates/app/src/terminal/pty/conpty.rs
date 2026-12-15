@@ -11,7 +11,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::SinkExt;
+use futures::channel::mpsc::Sender;
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, PSEUDOCONSOLE_INHERIT_CURSOR, ResizePseudoConsole};
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -34,7 +35,7 @@ pub struct Pty {
 }
 
 impl Pty {
-    pub fn spawn(executable: &Path, args: &[String], cwd: &Path, env: &HashMap<String, String>, cols: u16, rows: u16, conpty_inherit_cursor: bool, events: UnboundedSender<PtyEvent>) -> io::Result<Pty> {
+    pub fn spawn(executable: &Path, args: &[String], cwd: &Path, env: &HashMap<String, String>, cols: u16, rows: u16, conpty_inherit_cursor: bool, mut events: Sender<PtyEvent>) -> io::Result<Pty> {
         let (console_input, input) = pipe()?;
         let (output, console_output) = pipe()?;
         let mut console: HPCON = 0;
@@ -56,7 +57,7 @@ impl Pty {
         // The last output not followed by a shell check yet.
         let unchecked_output: Arc<Mutex<Option<Instant>>> = Arc::default();
         let mut reader = output;
-        let data_events = events.clone();
+        let mut data_events = events.clone();
         let output_at = unchecked_output.clone();
         std::thread::Builder::new().name("pty-read".into()).spawn(move || {
             let mut buffer = vec![0; 64 * 1024];
@@ -64,7 +65,7 @@ impl Pty {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
-                        if data_events.unbounded_send(PtyEvent::Data(buffer[..read].to_vec())).is_err() {
+                        if futures::executor::block_on(data_events.send(PtyEvent::Data(buffer[..read].to_vec()))).is_err() {
                             break;
                         }
                         *output_at.lock().unwrap() = Some(Instant::now());
@@ -94,7 +95,7 @@ impl Pty {
             let exited = unsafe { WaitForSingleObject(waited.as_raw_handle(), INFINITE) == 0 && GetExitCodeProcess(waited.as_raw_handle(), &mut code) != 0 };
             // windowsPtyAgent.ts flushes the output for FLUSH_DATA_INTERVAL (1 s) after the shell exited.
             std::thread::sleep(std::time::Duration::from_secs(1));
-            let _ = events.unbounded_send(PtyEvent::Exit(exited.then_some(code as i32)));
+            let _ = futures::executor::block_on(events.send(PtyEvent::Exit(exited.then_some(code as i32))));
         })?;
         Ok(Pty { console, input, process, shell_name, cwd: cwd.to_string_lossy().into_owned(), pid: pid as i32 })
     }

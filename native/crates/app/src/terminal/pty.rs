@@ -19,7 +19,9 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 #[cfg(unix)]
-use futures::channel::mpsc::UnboundedSender;
+use futures::SinkExt;
+#[cfg(unix)]
+use futures::channel::mpsc::Sender;
 
 #[cfg(windows)]
 mod conpty;
@@ -40,7 +42,7 @@ pub struct Pty {
 
 #[cfg(unix)]
 impl Pty {
-    pub fn spawn(executable: &Path, args: &[String], cwd: &Path, env: &HashMap<String, String>, cols: u16, rows: u16, _conpty_inherit_cursor: bool, events: UnboundedSender<PtyEvent>) -> io::Result<Pty> {
+    pub fn spawn(executable: &Path, args: &[String], cwd: &Path, env: &HashMap<String, String>, cols: u16, rows: u16, _conpty_inherit_cursor: bool, mut events: Sender<PtyEvent>) -> io::Result<Pty> {
         let (master, slave) = open_pty(cols, rows)?;
         let master_fd = master.as_raw_fd();
         let mut command = Command::new(executable);
@@ -65,7 +67,7 @@ impl Pty {
         let pid = child.id() as i32;
         let master = File::from(master);
         let mut reader = master.try_clone()?;
-        let data_events = events.clone();
+        let mut data_events = events.clone();
         let (read_done, read_finished) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new().name("pty-read".into()).spawn(move || {
             let _read_done = read_done;
@@ -74,7 +76,7 @@ impl Pty {
                 match reader.read(&mut buffer) {
                     Ok(0) | Err(_) => break,
                     Ok(read) => {
-                        if data_events.unbounded_send(PtyEvent::Data(buffer[..read].to_vec())).is_err() {
+                        if futures::executor::block_on(data_events.send(PtyEvent::Data(buffer[..read].to_vec()))).is_err() {
                             break;
                         }
                     }
@@ -86,7 +88,7 @@ impl Pty {
             let code = child.wait().ok().and_then(|status| status.code());
             // unixTerminal.ts emits exit once the pty socket closes, or after DESTROY_SOCKET_TIMEOUT_MS (200 ms).
             let _ = read_finished.recv_timeout(std::time::Duration::from_millis(200));
-            let _ = events.unbounded_send(PtyEvent::Exit(code));
+            let _ = futures::executor::block_on(events.send(PtyEvent::Exit(code)));
         })?;
         Ok(Pty { master, pid })
     }
