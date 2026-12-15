@@ -11,7 +11,7 @@ use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
 use core_foundation::number::CFNumber;
 use core_foundation::string::{CFString, CFStringRef};
 use futures::channel::mpsc::UnboundedSender;
-use objc2_app_kit::{NSView, NSWindowDidChangeOcclusionStateNotification, NSWindowOcclusionState, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification, NSWorkspaceWillSleepNotification};
+use objc2_app_kit::{NSView, NSWindowDidChangeOcclusionStateNotification, NSWindowDidEndLiveResizeNotification, NSWindowOcclusionState, NSWindowWillStartLiveResizeNotification, NSWorkspace, NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification, NSWorkspaceDidWakeNotification, NSWorkspaceWillPowerOffNotification, NSWorkspaceWillSleepNotification};
 use objc2_foundation::{NSDistributedNotificationCenter, NSNotification, NSNotificationCenter, NSOperationQueue, NSProcessInfo, NSProcessInfoThermalStateDidChangeNotification, NSString};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::json;
@@ -555,25 +555,59 @@ pub fn set_window_metal_surfaces_frozen(window: &gpui::Window, frozen: bool) {
     }
 }
 
-/// RAII guard that removes the `NSWindowDidChangeOcclusionStateNotification` observer from `NSNotificationCenter`
+/// Adjusts `maximumDrawableCount` on every `CAMetalLayer` attached to `ns_window`'s content view.
+/// Used to switch from double-buffering (2, lowest RAM) to triple-buffering (3, zero stutter at 120 Hz)
+/// exclusively during live window resize.
+fn set_window_metal_drawable_count(ns_window: &objc2_app_kit::NSWindow, count: usize) {
+    let Some(metal_class) = objc2::runtime::AnyClass::get(c"CAMetalLayer") else { return };
+    let Some(content_view) = ns_window.contentView() else { return };
+    // SAFETY: main thread; `content_view` and its CoreAnimation layer hierarchy are live AppKit objects.
+    unsafe {
+        let root_layer: *mut objc2::runtime::AnyObject = objc2::msg_send![&*content_view, layer];
+        if root_layer.is_null() {
+            return;
+        }
+        let apply = |layer: *mut objc2::runtime::AnyObject| {
+            let is_metal: bool = objc2::msg_send![layer, isKindOfClass: metal_class];
+            if is_metal {
+                let _: () = objc2::msg_send![layer, setMaximumDrawableCount: count];
+            }
+        };
+        apply(root_layer);
+        let sublayers: *mut objc2::runtime::AnyObject = objc2::msg_send![root_layer, sublayers];
+        if !sublayers.is_null() {
+            let n: usize = objc2::msg_send![sublayers, count];
+            for i in 0..n {
+                let sub: *mut objc2::runtime::AnyObject = objc2::msg_send![sublayers, objectAtIndex: i];
+                if !sub.is_null() {
+                    apply(sub);
+                }
+            }
+        }
+    }
+}
+
+/// RAII guard that removes the window occlusion and live-resize observers from `NSNotificationCenter`
 /// when the owning `Workbench` drops, preventing per-window observer leaks.
 pub struct WindowOcclusionGuard {
-    observer: objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>,
+    observers: Vec<objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_foundation::NSObjectProtocol>>>,
 }
 
 impl Drop for WindowOcclusionGuard {
     fn drop(&mut self) {
         let center = NSNotificationCenter::defaultCenter();
-        // SAFETY: `self.observer` is the live Objective-C token returned by `addObserverForName_object_queue_usingBlock`, valid as `&AnyObject`.
-        unsafe {
-            let token: &objc2::runtime::AnyObject = &*(objc2::rc::Retained::as_ptr(&self.observer).cast());
-            center.removeObserver(token);
+        for observer in &self.observers {
+            // SAFETY: each observer is a live Objective-C token returned by `addObserverForName_object_queue_usingBlock`, valid as `&AnyObject`.
+            unsafe {
+                let token: &objc2::runtime::AnyObject = &*(objc2::rc::Retained::as_ptr(observer).cast());
+                center.removeObserver(token);
+            }
         }
     }
 }
 
-/// Subscribes to `NSWindowDidChangeOcclusionStateNotification` for `window` and reports `true` whenever the window is
-/// completely occluded (covered, minimized, or on another macOS Space).
+/// Subscribes to `NSWindowDidChangeOcclusionStateNotification` for `window` (reporting `true` when occluded)
+/// and dynamically switches `CAMetalLayer.maximumDrawableCount` between 2 (idle/normal) and 3 (live resize).
 pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<bool>) -> Option<WindowOcclusionGuard> {
     let Ok(handle) = HasWindowHandle::window_handle(window) else { return None };
     let RawWindowHandle::AppKit(appkit) = handle.as_raw() else { return None };
@@ -594,17 +628,43 @@ pub fn watch_window_occlusion(window: &gpui::Window, events: UnboundedSender<boo
         }
         let _ = events.unbounded_send(occluded);
     });
+    let resize_start_block = RcBlock::new(|notification: NonNull<NSNotification>| {
+        // SAFETY: AppKit delivers `NSWindowWillStartLiveResizeNotification` with the NSWindow as `object` on main queue.
+        if let Some(win) = unsafe { notification.as_ref().object().and_then(|obj| obj.downcast::<objc2_app_kit::NSWindow>().ok()) } {
+            set_window_metal_drawable_count(&win, 3);
+        }
+    });
+    let resize_end_block = RcBlock::new(|notification: NonNull<NSNotification>| {
+        // SAFETY: AppKit delivers `NSWindowDidEndLiveResizeNotification` with the NSWindow as `object` on main queue.
+        if let Some(win) = unsafe { notification.as_ref().object().and_then(|obj| obj.downcast::<objc2_app_kit::NSWindow>().ok()) } {
+            set_window_metal_drawable_count(&win, 2);
+        }
+    });
     let center = NSNotificationCenter::defaultCenter();
-    // SAFETY: `NSWindowDidChangeOcclusionStateNotification` is an AppKit constant; `ns_window` is alive; the center copies the block.
-    let observer = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(NSWindowDidChangeOcclusionStateNotification),
-            Some(&*ns_window),
-            Some(&NSOperationQueue::mainQueue()),
-            &block,
-        )
+    // SAFETY: AppKit notification names are constants; `ns_window` is alive; the center copies the blocks.
+    let observers = unsafe {
+        vec![
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowDidChangeOcclusionStateNotification),
+                Some(&*ns_window),
+                Some(&NSOperationQueue::mainQueue()),
+                &block,
+            ),
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowWillStartLiveResizeNotification),
+                Some(&*ns_window),
+                Some(&NSOperationQueue::mainQueue()),
+                &resize_start_block,
+            ),
+            center.addObserverForName_object_queue_usingBlock(
+                Some(NSWindowDidEndLiveResizeNotification),
+                Some(&*ns_window),
+                Some(&NSOperationQueue::mainQueue()),
+                &resize_end_block,
+            ),
+        ]
     };
-    Some(WindowOcclusionGuard { observer })
+    Some(WindowOcclusionGuard { observers })
 }
 
 #[cfg(test)]

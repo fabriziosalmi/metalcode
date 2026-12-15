@@ -387,9 +387,9 @@ impl MetalRenderer {
         // Enable hardware lossless framebuffer compression on Apple Silicon (saves 40-50% unified memory bandwidth
         // when no backdrop blur readback is active).
         layer.setFramebufferOnly(true);
-        // Keep triple-buffering (3 drawables) on live windows so ProMotion 120 Hz live window resize
-        // never stalls waiting on `nextDrawable()`; parked background windows still shrink to 1x1 on Cold Freeze.
-        layer.setMaximumDrawableCount(3);
+        // Double-buffering (2 drawables) saves ~16 MiB of Retina IOSurface per window at rest;
+        // `power::macos::watch_window_occlusion` dynamically bumps to 3 drawables during live window resize.
+        layer.setMaximumDrawableCount(2);
         layer.setNeedsDisplayOnBoundsChange(true);
         // UIKit sizes a view's backing layer itself; only AppKit-hosted
         // layers need to track their superlayer's bounds.
