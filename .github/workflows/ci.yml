@@ -5,10 +5,9 @@ name: CI
 # push to main and workflow_dispatch run macOS + Linux x64 tests, clippy and smoke runs (CD).
 # A pull request that changes only documents runs `checks` alone (port/tools/ci-changes).
 # Outside CI: ui-pair, pixel-check and api-tests need the reference app and a GUI session (port/tools/studio --lane).
+# MetalCode runs this CI by hand only: GitHub's macOS runners bill a private repository by the minute, and fab ship
+# runs the tests locally before a release (AGENTS.md "MetalCode").
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
