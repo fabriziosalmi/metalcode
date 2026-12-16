@@ -82,7 +82,7 @@ fn a_background_job_is_a_child_process_of_the_shell() {
     assert!(!has_children_once_started("echo started; read line", "echo started & set /p line="));
 }
 
-fn run_to_exit(instance: &mut TerminalInstance, mut receiver: futures::channel::mpsc::Receiver<PtyEvent>, colors: &colors::TerminalColors) {
+fn run_to_exit(instance: &mut TerminalInstance, mut receiver: futures::channel::mpsc::UnboundedReceiver<PtyEvent>, colors: &colors::TerminalColors) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while instance.exit_code.is_none() && Instant::now() < deadline {
         match receiver.try_recv() {
@@ -368,32 +368,17 @@ fn multi_line_pastes_follow_the_paste_warning() {
 
 #[cfg(unix)]
 #[test]
-fn bounded_pty_channel_delivers_high_volume_burst_and_exits_cleanly() {
-    // Emit ~540 KiB across many PTY reads (>8x the 64-slot bounded channel) to verify backpressure drains cleanly to exit.
-    let launch = shell("yes 0123456789abcdef0123456789abcdef | head -n 16384; printf 'DONE_MARKER\\n'", "");
-    let (mut instance, receiver) = TerminalInstance::new(1, launch, 80, 10, Config { scrolling_history: 200, ..Config::default() });
-    let mut receiver = receiver.expect("the shell spawned");
-    let mut total_bytes = 0usize;
-    let mut chunks = 0usize;
-    let mut tail = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while instance.exit_code.is_none() && Instant::now() < deadline {
-        match receiver.try_recv() {
-            Ok(PtyEvent::Data(bytes)) => {
-                total_bytes += bytes.len();
-                chunks += 1;
-                tail.extend_from_slice(&bytes);
-                if tail.len() > 256 {
-                    let drop = tail.len() - 256;
-                    tail.drain(..drop);
-                }
-            }
-            Ok(PtyEvent::Exit(code)) => instance.exited(code),
-            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+fn localized_exit_reorders_arguments_without_changing_shell_input() {
+    let _pack = crate::nls::test_pack::set(json!({
+        "vs/workbench/contrib/terminal/browser/terminalInstance": {
+            "launchFailed.exitCodeAndCommandLine": "Kod {1}, polecenie {0}",
+            "terminated.exitCodeAndCommandLine": "Kod {1}, polecenie {0}"
         }
-    }
-    assert_eq!(instance.exit_code, Some(Some(0)), "total_bytes={total_bytes}, chunks={chunks}");
-    assert!(total_bytes > 500_000, "expected >500 KiB burst, got {total_bytes} bytes");
-    assert!(chunks > PTY_EVENT_CHANNEL_CAPACITY, "expected >{PTY_EVENT_CHANNEL_CAPACITY} chunks to exercise backpressure, got {chunks}");
-    assert!(String::from_utf8_lossy(&tail).contains("DONE_MARKER"));
+    }));
+    let script = r#"IFS= read -r line && [ "$line" = 'Kill Terminal {1} ż' ] && exit 17; exit 1"#;
+    let (mut instance, receiver) = TerminalInstance::new(1, shell(script, ""), 80, 5, Config::default());
+    instance.send_text("Kill Terminal {1} ż", true);
+    run_to_exit(&mut instance, receiver.expect("the shell spawned"), &dark_colors());
+    assert_eq!(instance.exit_code, Some(Some(17)));
+    assert_eq!(instance.exit_message(17), Some(format!("Kod 17, polecenie /bin/sh '-c', '{script}'")));
 }

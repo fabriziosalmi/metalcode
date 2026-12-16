@@ -460,6 +460,24 @@ fn a_markdown_hover_wraps_at_the_max_width_and_is_placed_by_its_measured_size(cx
     assert_eq!(links, ["command:extension.js-debug.createDiagnostics"]);
 }
 
+/// scm.css `.history-item-hover`: a commit hover's paragraphs are 4px apart, not the 8px of other hovers, with 4px over
+/// the first and 2px under the last.
+#[gpui::test]
+fn a_history_item_hover_s_paragraphs_are_4px_apart(cx: &mut TestAppContext) {
+    let (workbench, cx) = open_workbench("hover-history-item-spacing", cx);
+    let target = Bounds { origin: point(px(300.), px(400.)), size: size(px(16.), px(22.)) };
+    let markdown = serde_json::json!({ "value": "one\n\ntwo\n\nthree" });
+    workbench.update_in(cx, |workbench, window, cx| workbench.show_managed_hover("target", super::HoverContent::Markdown(markdown), HoverOptions::history_item(), target, window, cx));
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            window.simulate_next_frame(cx);
+            drop(window.draw(cx));
+        });
+    }
+    let hover = cx.debug_bounds("workbench-hover").expect("the hover draws");
+    assert_eq!(hover.size.height, px(4. + 3. * 19. + 2. * 4. + 2. + 2. * 2. + 2.), "three lines, their margins, the padding and the border");
+}
+
 /// hoverWidget.ts `adjustHoverMaxHeight`: a markdown hover taller than its `maxHeightRatio` of the window (a long commit
 /// message in the Graph) is cut to that height and placed by it, and the wheel over it scrolls its contents to their
 /// end, not the list under it.
@@ -553,6 +571,37 @@ fn tab_loops_over_a_trap_focus_hovers_links(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("tab enter");
     assert_eq!(focused_link(cx), None, "the link's hover hides");
     assert_ne!(side_bar(cx), before, "Enter opened the command link");
+}
+
+/// hoverWidget.ts (#352029): Tab sets up the focus trap when it is pressed, so actions rendered after the hover shows
+/// are in it, and Shift+Tab from the container reaches the last one then, not the one from when the hover opened.
+#[gpui::test]
+fn tab_in_a_hover_sets_up_the_focus_trap_after_its_actions_render(cx: &mut TestAppContext) {
+    let (workbench, cx) = open_workbench("hover-late-actions", cx);
+    workbench.update_in(cx, |workbench, window, cx| {
+        window.focus(&workbench.status_bar_focus, cx);
+        let bounds = Bounds { origin: point(px(100.), px(100.)), size: size(px(50.), px(20.)) };
+        workbench.show_focused_hover(super::HoverTarget { id: "target".into(), content: super::HoverContent::Text("Status".into()), options: HoverOptions::managed(), bounds, mouse_x: None }, true, window, cx);
+    });
+    let focused = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.hovers.shown.as_ref().map(|shown| shown.focused_link));
+    let replace = |cx: &mut gpui::VisualTestContext, value: &str| workbench.update_in(cx, |workbench, window, cx| {
+        let content = super::HoverContent::Markdown(serde_json::json!({ "value": value, "isTrusted": true }));
+        workbench.replace_shown_hover(&"target".into(), Some(content), window);
+        cx.notify();
+    });
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(None), "a loading hover keeps the focus");
+    replace(cx, "[Open](https://example.com)");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(focused(cx), Some(Some(0)));
+    replace(cx, "[Open](https://example.com) [Toggle](command:workbench.action.toggleSidebarVisibility)");
+    assert_eq!(focused(cx), Some(None), "replacing focused content returns focus to the container");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(focused(cx), Some(Some(1)));
+    let before = workbench.read_with(cx, |workbench, _| workbench.side_bar_visible());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(focused(cx), None);
+    assert_ne!(workbench.read_with(cx, |workbench, _| workbench.side_bar_visible()), before);
 }
 
 /// statusbarActions.ts: in the focused status bar Home, End and the arrows move an entry focus through the drawn
@@ -1024,4 +1073,23 @@ fn hover_links_take_the_hover_link_color_only_when_it_is_set(cx: &mut TestAppCon
     });
     let rgb = gpui::rgb;
     assert_eq!(colors, [[rgb(0x123456), rgb(0x654321), rgb(0x123456)], [rgb(0xabcdef), rgb(0xabcdef), rgb(0x123456)]]);
+}
+
+#[test]
+fn action_titles_use_the_command_and_state_before_adding_shortcuts() {
+    use super::action_title;
+
+    let _pack = crate::nls::test_pack::set(serde_json::json!({
+        "vs/workbench/contrib/files/browser/views/explorerView": {"createNewFile": "Nowy plik..."},
+        "vs/workbench/browser/parts/editor/editor.contribution": {"navigate.next.label": "Następna zmiana"},
+        "vs/workbench/contrib/preferences/browser/keybindingsEditor": {"editKeybindingLabel": "Zmień", "addKeybindingLabel": "Dodaj"},
+        "vs/workbench/contrib/markers/browser/messages": {"markers.panel.title.problems": "Problemy"}
+    }));
+    assert_eq!(action_title("workbench.files.action.createFileFromExplorer", "New File..."), "Nowy plik...");
+    assert_eq!(action_title("workbench.action.compareEditor.nextChange", "Next Change"), "Następna zmiana");
+    assert_eq!(action_title("keybindings.editor.defineKeybinding", "Change Keybinding"), "Zmień");
+    assert_eq!(action_title("keybindings.editor.defineKeybinding", "Add Keybinding"), "Dodaj");
+    assert_eq!(action_title("workbench.actions.view.problems", "Problems"), "Problemy");
+    assert_eq!(action_title("extension.example", "New File..."), "New File...");
+    assert_eq!(action_title("workbench.action.compareEditor.previousChange", "Previous Change"), "Previous Change");
 }

@@ -61,7 +61,7 @@ impl Workbench {
 
     /// The `+` after the last tab, while `MenuId.EditorTabsBarAddTab` has entries (`workbench.editor.newTabButton`).
     pub(super) fn add_tab_button(&self, group: u32, place: AddTabPlace, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let context = self.key_context_map(window);
+        let context = self.key_context(window);
         if menu_actions(&self.menus, MenuId::EditorTabsBarAddTab, &context).is_empty() {
             return None;
         }
@@ -94,7 +94,7 @@ impl Workbench {
             }))
             .on_click(|_: &ClickEvent, _, cx| cx.stop_propagation())
             .child(canvas(move |element_bounds, _, _| measured.set(element_bounds), |_, _, _, _| {}).absolute().size_full())
-            .child(self.hover_target(("add-tab-hover", group as usize), HoverContent::Text("Add Tab".into()), HoverOptions::mouse()));
+            .child(self.hover_target(("add-tab-hover", group as usize), HoverContent::Text(crate::nls::localize_key(Some("vs/workbench/browser/parts/editor/editorAddTabControl#addTab"), "Add Tab").into_owned()), HoverOptions::mouse()));
         // The wrapped layout reads its width with the margins, as `--last-tab-add-tab-width` holds them.
         let wrap_width = self.tab_wrap(group).add_tab_width;
         let measure = canvas(move |bounds, _, _| wrap_width.set(f32::from(bounds.size.width) + margin_left + margin_right), |_, _, _, _| {}).absolute().size_full();

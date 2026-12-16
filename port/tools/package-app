@@ -16,9 +16,9 @@ import { buildProduct, copyAppFiles, displayVersion, rebuildNativeModule, writeF
 import { vscodeSrc } from './vscode-src.ts';
 
 const root = process.cwd();
-const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.150.0');
+const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.151.0');
 const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? (existsSync(join(ref, 'extensions')) ? join(ref, 'extensions') : join(vscodeSrc, 'extensions'));
-const out = process.env.OUT ?? join(root, 'native/target/MetalCode.app');
+const out = process.env.OUT ?? join(root, 'native/target/RSCode.app');
 const identity = process.env.IDENTITY ?? '-';
 // VS Code's target platform names (darwin-arm64, darwin-x64), as stores/mod.rs CURRENT_TARGET_PLATFORM and the update feeds.
 const platform = process.platform;
@@ -46,8 +46,7 @@ const app = join(contents, 'Resources/app');
 mkdirSync(join(contents, 'MacOS'), { recursive: true });
 mkdirSync(app, { recursive: true });
 
-const profile = process.env.PROFILE ?? 'release';
-cpSync(arch === hostArch ? `native/target/${profile}/rscode` : `native/target/${rustTarget}/${profile}/rscode`, join(contents, 'MacOS/rscode'));
+cpSync(arch === hostArch ? 'native/target/release/rscode' : `native/target/${rustTarget}/release/rscode`, join(contents, 'MacOS/rscode'));
 cpSync(arch === hostArch ? realpathSync(Bun.which('bun')!) : await downloadBun(), join(contents, 'MacOS/bun'));
 // gulpfile.vscode.ts: the shell command's script, with the app binary for Electron's (cli.rs takes the CLI part).
 const shellCommand = readFileSync(join(vscodeSrc, 'resources/darwin/bin/code.sh'), 'utf8').replaceAll('@@APPNAME@@', product.applicationName).replaceAll('@@NAME@@', 'rscode');
@@ -85,8 +84,7 @@ if (wrongArch.length) {
 	throw new Error(`not ${machOArch}: ${wrongArch.join(', ')}`);
 }
 
-// Info.plist: the reference build's document types (build/lib/electron.ts) when present (or VS Code.app fallback),
-// the port's names, URL protocol, and microphone usage description (#469).
+// Info.plist: the reference build's document types (build/lib/electron.ts), the port's names and URL protocol.
 const refPlistCandidates = [
 	join(ref, '.build/electron/Code - OSS.app/Contents/Info.plist'),
 	'/Applications/Visual Studio Code.app/Contents/Info.plist',
@@ -107,15 +105,19 @@ const plist = {
 	CFBundlePackageType: 'APPL',
 	CFBundleShortVersionString: version,
 	CFBundleVersion: version,
-	CFBundleDocumentTypes: reference.CFBundleDocumentTypes ?? [],
+	CFBundleDocumentTypes: reference.CFBundleDocumentTypes,
 	CFBundleURLTypes: [{ CFBundleTypeRole: 'Viewer', CFBundleURLName: product.nameLong, CFBundleURLSchemes: [product.urlProtocol] }],
 	LSApplicationCategoryType: 'public.app-category.developer-tools',
 	// libghostty-vt builds for macOS 13.0 at the least: Ghostty's Config.zig forces it on a macOS host.
 	LSMinimumSystemVersion: '13.0',
 	NSHighResolutionCapable: true,
+	// Electron's Info.plist carries these two, which is why the reference build asks for access and shows up in
+	// System Settings. Without them macOS denies the microphone and the camera without a prompt, so an extension
+	// that records from the extension host (speech to text) gets silence.
+	NSMicrophoneUsageDescription: `${product.nameLong} needs access to the microphone.`,
+	NSCameraUsageDescription: `${product.nameLong} needs access to the camera.`,
 	NSSupportsAutomaticGraphicsSwitching: true,
 	NSPrincipalClass: 'NSApplication',
-	NSMicrophoneUsageDescription: reference.NSMicrophoneUsageDescription ?? 'An application in MetalCode wants to use the Microphone.',
 	NSHumanReadableCopyright: 'Copyright (C) RSCode contributors and Microsoft Corporation. Apache License 2.0, portions MIT License.',
 };
 writeFileSync(join(contents, 'Info.plist.json'), JSON.stringify(plist));
@@ -128,15 +130,14 @@ await Bun.$`xcrun actool ${join(root, 'port/AppIcon.icon')} --compile ${join(con
 if (!existsSync(join(contents, 'Resources/Assets.car')) || !existsSync(join(contents, 'Resources/AppIcon.icns'))) {
 	throw new Error('actool wrote no app icon');
 }
-for (const icon of new Set<string>((reference.CFBundleDocumentTypes ?? []).map((type: { CFBundleTypeIconFile?: string }) => type.CFBundleTypeIconFile).filter((x: string | undefined): x is string => Boolean(x)))) {
-	const srcIcon = join(vscodeSrc, 'resources/darwin', icon);
-	if (existsSync(srcIcon)) {
-		cpSync(srcIcon, join(contents, 'Resources', icon));
-	}
+for (const icon of new Set<string>(reference.CFBundleDocumentTypes.map((type: { CFBundleTypeIconFile: string }) => type.CFBundleTypeIconFile))) {
+	cpSync(join(vscodeSrc, 'resources/darwin', icon), join(contents, 'Resources', icon));
 }
 
 // Every Mach-O inside is signed first (native modules, ripgrep, bun), then the app; bun needs JIT and the
-// executable memory of JavaScriptCore, loads native modules signed by others, and audio-input for dictation (#469).
+// executable memory of JavaScriptCore, and loads native modules signed by others. The hardened runtime denies the
+// microphone and the camera without the device entitlements of build/azure-pipelines/darwin/app-entitlements.plist;
+// its `com.apple.security.automation.apple-events` stays out, the port drives no other app through Apple events.
 const entitlements = join(contents, '..', '..', 'rscode.entitlements');
 writeFileSync(entitlements, `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -145,6 +146,7 @@ writeFileSync(entitlements, `<?xml version="1.0" encoding="UTF-8"?>
 <key>com.apple.security.cs.allow-unsigned-executable-memory</key><true/>
 <key>com.apple.security.cs.disable-library-validation</key><true/>
 <key>com.apple.security.device.audio-input</key><true/>
+<key>com.apple.security.device.camera</key><true/>
 </dict></plist>
 `);
 const binaries = machO.filter(file => file.startsWith(app));
@@ -182,7 +184,7 @@ const verify = await Bun.$`codesign --verify --deep --strict --verbose=2 ${out}`
 console.log(`${out}: ${binaries.length + 2} signatures as ${identity}, codesign --verify ${verify.exitCode === 0 ? 'ok' : 'failed'}`);
 console.log(verify.stderr.toString().trim());
 if (verify.exitCode === 0) {
-	const zip = join(dirname(out), `MetalCode-${displayVersion(product)}-${platform}-${arch}.zip`);
+	const zip = join(dirname(out), `RSCode-${displayVersion(product)}-${platform}-${arch}.zip`);
 	rmSync(zip, { force: true });
 	// Without --norsrc --noextattr ditto stores each file's xattrs as `._` files inside the app; unzippers other than
 	// Archive Utility write them out and break the seal: "RSCode is damaged" (issue 29).
@@ -199,10 +201,6 @@ const status = (await Bun.$`spctl --status`.nothrow().text()).trim();
 if (status !== 'assessments enabled') {
 	console.log(`spctl -a: not assessed, Gatekeeper reports "${status}"`);
 	process.exit(verify.exitCode || 3);
-}
-if (identity === '-') {
-	console.log('spctl -a: skipped for ad-hoc signature ("-")');
-	process.exit(verify.exitCode);
 }
 const assessment = await Bun.$`spctl -a -vv ${out}`.nothrow();
 console.log(`spctl -a: exit ${assessment.exitCode}: ${assessment.stderr.toString().trim()}`);

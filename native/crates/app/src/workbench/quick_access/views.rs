@@ -70,7 +70,7 @@ impl Workbench {
             accepts.push(pick.accept);
         }
         if accepts.is_empty() {
-            entries = vec![Entry::Item(Item { handle: 0, label: "No matching views".into(), ..Item::default() })];
+            entries = vec![Entry::Item(Item { handle: 0, label: crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#noViewResults"), "No matching views").into_owned(), ..Item::default() })];
             accepts = vec![Accept::Nothing];
         }
         (entries, accepts)
@@ -90,9 +90,9 @@ impl Workbench {
                 true => format!("{}.focus", self.generated_container_view(id).expect("a container with a view").id),
                 false => id.to_owned(),
             };
-            picks.push(command(title, "Side Bar", open));
+            picks.push(command(title, &crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#views"), "Side Bar"), open));
         }
-        for (part, location) in [(Part::Panel, "Panel"), (Part::AuxiliaryBar, "Secondary Side Bar")] {
+        for (part, location) in [(Part::Panel, &crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#panels"), "Panel")), (Part::AuxiliaryBar, &crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#secondary side bar"), "Secondary Side Bar"))] {
             for tab in self.part_tabs(part) {
                 picks.push(command(tab.title, location, format!("{}.focus", tab.view)));
             }
@@ -101,7 +101,7 @@ impl Workbench {
         // Every view whose `when` holds, by container.
         for (_, container, title) in self.containers_by_location() {
             if container == DEBUG_CONTAINER && self.debug_views().iter().any(|(id, _)| *id == DEBUG_WELCOME_VIEW) {
-                picks.push(command("Run", &title, format!("{DEBUG_WELCOME_VIEW}.focus")));
+                picks.push(command(&crate::nls::localize_in(DEBUG_WELCOME_VIEW, "Run"), &title, format!("{DEBUG_WELCOME_VIEW}.focus")));
             }
             for view in self.views_in(container) {
                 if self.view_when_holds(&view) {
@@ -113,33 +113,28 @@ impl Workbench {
         for (group_index, group) in self.terminal_view.group_instances().iter().enumerate() {
             for (terminal_index, &id) in group.iter().enumerate() {
                 let Some(instance) = self.terminal_view.instance(id) else { continue };
-                let label = format!("{}.{}: {}", group_index + 1, terminal_index + 1, instance.title());
-                picks.push(ViewPick { label, container_label: "Terminal".into(), accept: Accept::Terminal(id) });
+                let label = crate::nls::localize_args("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#terminalTitle", "{0}: {1}", &[&format!("{}.{}", group_index + 1, terminal_index + 1), &instance.title()]);
+                picks.push(ViewPick { label, container_label: crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#terminals"), "Terminal").into_owned(), accept: Accept::Terminal(id) });
             }
         }
 
         // debugSession.ts `hasSeparateRepl`.
         for session in &self.debug.sessions {
             if session.parent.is_none() || session.options["repl"] != "mergeWithParent" {
-                picks.push(ViewPick { label: session.name.clone(), container_label: "Debug Console".into(), accept: Accept::View(ViewTarget::DebugConsole(session.id.clone())) });
+                picks.push(ViewPick { label: session.name.clone(), container_label: crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#debugConsoles"), "Debug Console").into_owned(), accept: Accept::View(ViewTarget::DebugConsole(session.id.clone())) });
             }
         }
 
         for channel in &self.output.channels {
-            picks.push(ViewPick { label: channel.label.clone(), container_label: "Output".into(), accept: Accept::View(ViewTarget::OutputChannel(channel.id.clone())) });
+            picks.push(ViewPick { label: channel.label.clone(), container_label: crate::nls::localize_key(Some("vs/workbench/contrib/quickaccess/browser/viewQuickAccess#channels"), "Output").into_owned(), accept: Accept::View(ViewTarget::OutputChannel(channel.id.clone())) });
         }
         picks
     }
 
     /// The view's `when`, which `allViewDescriptors` keeps whether or not the user hid the view.
     pub(in crate::workbench) fn view_when_holds(&self, view: &MovableView) -> bool {
-        let context = self.view_context();
-        self.view_when_holds_in(view, &context)
-    }
-
-    pub(in crate::workbench) fn view_when_holds_in(&self, view: &MovableView, context: &dyn crate::contextkey::Context) -> bool {
         match self.tree_views.views.iter().find(|tree_view| tree_view.id == view.id) {
-            Some(tree_view) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(context)),
+            Some(tree_view) => tree_view.when.as_ref().is_none_or(|when| when.evaluate(&self.context_keys)),
             None if view.id == SCM_REPOSITORIES_VIEW => !self.scm.model.providers.is_empty(),
             None => matches!(view.id, OPEN_EDITORS_VIEW | OUTLINE_VIEW | TIMELINE_VIEW) || self.movable_view_shown(view),
         }

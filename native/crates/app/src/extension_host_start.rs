@@ -95,6 +95,7 @@ impl Workbench {
             development,
             host_debug: self.extension_host_debug.clone(),
             watch_errors: self.watch_errors.clone(),
+            file_changes: self.file_changes.clone(),
         };
         let window_closed = Arc::new(AtomicBool::new(false));
         let (session_ended, ended) = oneshot::channel::<()>();
@@ -103,7 +104,6 @@ impl Workbench {
         std::thread::Builder::new()
             .name("exthost-session".into())
             .spawn(move || {
-                crate::power::set_thread_qos(crate::power::ThreadQos::Utility);
                 let runs_tests = window_state.development.as_ref().is_some_and(|development| development.tests_path.is_some());
                 if let Err(error) = run_extension_host(window_state, main_thread, request_sender, replies, inbox, &status, &window_closed) {
                     if runs_tests {
@@ -116,7 +116,7 @@ impl Workbench {
                 let _ = session_ended.send(());
             })
             .expect("spawn exthost session thread");
-        serve_host_requests(requests, reply_sender, window, cx);
+        serve_host_requests(start, requests, reply_sender, window, cx);
         serve_main_thread_requests(main_thread_requests, window, cx);
         let (activated_sender, activated) = oneshot::channel();
         let mut activated_sender = Some(activated_sender);
@@ -133,18 +133,13 @@ impl Workbench {
                 if line == EXITED_LINE || (handshake_done && line.starts_with(FAILED_PREFIX)) {
                     let _ = workbench.update_in(cx, |workbench, window, cx| workbench.extension_host_exited(start, window, cx));
                 }
-                if let Some(pid_str) = line.strip_prefix(HANDSHAKE_PREFIX) {
+                if line.starts_with(HANDSHAKE_PREFIX) {
                     handshake_done = true;
-                    let pid = pid_str.trim().parse::<u32>().ok();
-                    let _ = workbench.update(cx, |workbench, _| {
-                        workbench.exthost_pid = pid;
-                        if workbench.window_occluded
-                            && let Some(pid) = pid
-                        {
-                            crate::power::set_process_background_throttle(pid, true);
-                        }
+                    let _ = workbench.update(cx, |workbench, cx| {
                         workbench.host.installed_extensions_registered = true;
                         workbench.store_custom_editors_memento();
+                        // Restored webviews whose extension is unavailable fail on the next render (webview_panels.rs).
+                        cx.notify();
                     });
                     if start == 1 {
                         perf::mark("code/didLoadExtensions");
@@ -178,6 +173,8 @@ struct WindowState {
     host_debug: ExtensionHostDebug,
     /// fileService.ts `onDidWatchError`: the session's watchers report to the workbench's.
     watch_errors: files::watcher::OnError,
+    /// fileService.ts `onDidFilesChange`: the workspace watcher's changes, which the session forwards to the host.
+    file_changes: files::watcher::FileChanges,
 }
 
 /// The extension host bundle: in the app files of RSCode.app, else port/tools/build-exthost's output in the checkout.
@@ -200,7 +197,7 @@ fn run_extension_host(
     status: &UnboundedSender<String>,
     window_closed: &AtomicBool,
 ) -> anyhow::Result<()> {
-    let WindowState { launch, app_root, extensions, settings, mut storage, workspace_trusted, workspace, development, host_debug, watch_errors } = window_state;
+    let WindowState { launch, app_root, extensions, settings, mut storage, workspace_trusted, workspace, development, host_debug, watch_errors, file_changes } = window_state;
     let user_data = launch.user_data;
     let paths = SessionPaths { app_root: &app_root, user_data: &user_data, workspace: workspace.as_ref() };
     let extension_tests = development.as_ref().is_some_and(|development| development.tests_path.is_some());
@@ -236,8 +233,7 @@ fn run_extension_host(
     let _ = status.unbounded_send(format!("{HANDSHAKE_PREFIX}{}", host.child.id()));
     let mut session = Session::new(host);
     let folders: Vec<WorkspaceFolder> = workspace.iter().flat_map(|workspace| workspace.folders.clone()).collect();
-    let watched = workspace_watches(&folders, &settings.lock().unwrap());
-    session.files = Some(MainThreadFiles::new(&watched, &extensions, settings.clone(), waker.clone(), watch_errors));
+    session.files = Some(MainThreadFiles::new(&file_changes, &extensions, settings.clone(), waker.clone(), watch_errors));
     session.workspace = Some(MainThreadWorkspace::new(folders, settings.clone(), &app_root, waker));
     session.configuration = Some(MainThreadConfiguration::new(settings, development.is_some()));
     session.storage = Some(storage);
