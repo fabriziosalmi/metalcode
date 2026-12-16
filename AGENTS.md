@@ -58,3 +58,13 @@ Open every pull request through `.agents/skills/pr/SKILL.md`, the repo's own `pr
 ### Domain docs
 
 Single-context: `GLOSSARY.md` at the root, extended by `/domain-modeling` when a term is resolved; decisions in `port/notes.md`. See `docs/agents/domain.md`.
+
+## MetalCode
+
+This repository is MetalCode, a fork of RSCode: `origin` is RSCode (`rokartur/rscode`), `metalcode` (`fabriziosalmi/metalcode`) is where MetalCode lives. These rules win over the RSCode rules above where they differ.
+
+- `main` on `metalcode` is the only long-lived branch. It is protected: no force push, no deletion, every change through a pull request.
+- One branch per piece of work: `fab/<topic>` from `main`, in its own worktree (`git worktree add ../rscode-ng-<topic> -b fab/<topic> main`), merged through a pull request to `main`. After the merge GitHub deletes the remote branch; remove the worktree and the local branch (`git worktree remove`, `git branch -d`).
+- Upstream sync: a branch `sync/<VS Code version>` from `main` that merges `origin/main`, through a pull request like any other change. What the merge drops from MetalCode goes in `port/notes.md`.
+- Releases: the tag `v<display version>` goes on a commit of `main` only, after `fab ship --repo rscode-ng` gives a valid receipt for that commit, and the release app is built from that commit. `port/product.json` `release` is bumped in a pull request before.
+- Release archives, backups of installed builds and measurement runs stay outside the repository, never under `native/target`.
