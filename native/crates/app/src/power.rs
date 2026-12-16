@@ -17,13 +17,14 @@ pub use linux::{animations_disabled, on_battery_power, system_idle_time, thermal
 #[cfg(target_os = "macos")]
 use macos::{Assertion, create_assertion, release_assertion, screen_locked};
 #[cfg(target_os = "macos")]
-pub use macos::{WindowOcclusionGuard, lz4_compress, lz4_decompress, on_battery_power, release_free_pages, set_file_nocache, set_process_background_throttle, set_thread_qos, set_window_metal_surfaces_frozen, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
+pub use macos::{WindowOcclusionGuard, lz4_compress, lz4_decompress, on_battery_power, release_free_pages, set_process_background_throttle, set_thread_qos, set_window_metal_surfaces_frozen, system_idle_time, thermal_state, watch, watch_accessibility_display, watch_memory_pressure, watch_window_occlusion};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ThreadQos {
     UserInteractive,
     #[expect(dead_code, reason = "reserved for user-initiated foreground search/tree-sitter pools")]
     UserInitiated,
+    #[cfg_attr(not(all(test, target_os = "macos")), expect(dead_code, reason = "only the QoS test of power/macos.rs sets it"))]
     Utility,
     Background,
 }
@@ -39,9 +40,6 @@ pub fn release_free_pages() {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn set_thread_qos(_qos: ThreadQos) {}
-
-#[cfg(not(target_os = "macos"))]
-pub fn set_file_nocache(_file: &std::fs::File) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn lz4_compress(_input: &[u8]) -> Option<Vec<u8>> {

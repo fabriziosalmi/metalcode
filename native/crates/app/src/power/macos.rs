@@ -363,16 +363,6 @@ pub fn hardware_crc32c(data: &[u8]) -> u32 {
     !crc
 }
 
-/// Sets `F_NOCACHE` on an open file descriptor so large sequential reads (>4 MiB) bypass the macOS Unified
-/// Buffer Cache and do not evict other open sessions into swap.
-pub fn set_file_nocache(file: &std::fs::File) {
-    use std::os::fd::AsRawFd;
-    // SAFETY: `file.as_raw_fd()` is a live open file descriptor; `F_NOCACHE` takes an integer flag (1).
-    unsafe {
-        libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1);
-    }
-}
-
 /// Compresses `input` in memory with Apple `libcompression` (`COMPRESSION_LZ4`, hardware-tuned on Apple Silicon).
 /// Returns `None` if the data is incompressible (compressed size >= input size).
 pub fn lz4_compress(input: &[u8]) -> Option<Vec<u8>> {
