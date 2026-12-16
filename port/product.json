@@ -7,10 +7,10 @@
 	"linuxDesktopName": "com.fabriziosalmi.metalcode",
 	"linuxIconName": "metalcode",
 	"urlProtocol": "metalcode",
-	"updateUrl": "https://github.com/rokartur/rscode/releases",
-	"downloadUrl": "https://github.com/rokartur/rscode/releases/latest",
-	"releaseNotesUrl": "https://github.com/rokartur/rscode/releases",
-	"release": 1,
+	"updateUrl": "https://github.com/fabriziosalmi/metalcode/releases",
+	"downloadUrl": "https://github.com/fabriziosalmi/metalcode/releases/latest",
+	"releaseNotesUrl": "https://github.com/fabriziosalmi/metalcode/releases",
+	"release": 2,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"
