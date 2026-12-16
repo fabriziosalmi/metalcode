@@ -18,7 +18,7 @@ import { vscodeSrc } from './vscode-src.ts';
 const root = process.cwd();
 const ref = process.env.REF ?? join(process.env.HOME!, 'Developer/vscode-ref-1.151.0');
 const extensionsDir = process.env.VSCODE_GPUI_EXTENSIONS ?? (existsSync(join(ref, 'extensions')) ? join(ref, 'extensions') : join(vscodeSrc, 'extensions'));
-const out = process.env.OUT ?? join(root, 'native/target/RSCode.app');
+const out = process.env.OUT ?? join(root, 'native/target/MetalCode.app');
 const identity = process.env.IDENTITY ?? '-';
 // VS Code's target platform names (darwin-arm64, darwin-x64), as stores/mod.rs CURRENT_TARGET_PLATFORM and the update feeds.
 const platform = process.platform;
@@ -184,7 +184,7 @@ const verify = await Bun.$`codesign --verify --deep --strict --verbose=2 ${out}`
 console.log(`${out}: ${binaries.length + 2} signatures as ${identity}, codesign --verify ${verify.exitCode === 0 ? 'ok' : 'failed'}`);
 console.log(verify.stderr.toString().trim());
 if (verify.exitCode === 0) {
-	const zip = join(dirname(out), `RSCode-${displayVersion(product)}-${platform}-${arch}.zip`);
+	const zip = join(dirname(out), `${product.nameShort}-${displayVersion(product)}-${platform}-${arch}.zip`);
 	rmSync(zip, { force: true });
 	// Without --norsrc --noextattr ditto stores each file's xattrs as `._` files inside the app; unzippers other than
 	// Archive Utility write them out and break the seal: "RSCode is damaged" (issue 29).
@@ -201,6 +201,11 @@ const status = (await Bun.$`spctl --status`.nothrow().text()).trim();
 if (status !== 'assessments enabled') {
 	console.log(`spctl -a: not assessed, Gatekeeper reports "${status}"`);
 	process.exit(verify.exitCode || 3);
+}
+// An ad-hoc signature ("-") is never accepted by Gatekeeper: the assessment says nothing about the bundle.
+if (identity === '-') {
+	console.log('spctl -a: skipped for an ad-hoc signature');
+	process.exit(verify.exitCode);
 }
 const assessment = await Bun.$`spctl -a -vv ${out}`.nothrow();
 console.log(`spctl -a: exit ${assessment.exitCode}: ${assessment.stderr.toString().trim()}`);
