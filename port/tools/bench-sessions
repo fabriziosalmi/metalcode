@@ -14,7 +14,7 @@
 // Or via port/tools/bench:
 //   SESSIONS=6 FOLDERS="repo1:repo2:..." port/tools/bench
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
 	evaluateMultiSession,
@@ -206,7 +206,9 @@ async function main() {
 	folders = folders.slice(0, sessions);
 
 	const toolsDir = dirname(resolve(import.meta.path));
-	const scratch = mkdtempSync(join(tmpdir(), 'rscode-bench-sessions-'));
+	// A short root: under macOS $TMPDIR, `<user data>/<version>-main.sock` is 105 bytes, over sun_path's 104, and a build
+	// without a short-socket fallback then opens each session in its own process, which a user's default path never does.
+	const scratch = mkdtempSync('/tmp/rbs-');
 	const userDataDir = join(scratch, 'user-data');
 	const extensionsDir = join(scratch, 'extensions');
 	mkdirSync(join(userDataDir, 'User'), { recursive: true });
