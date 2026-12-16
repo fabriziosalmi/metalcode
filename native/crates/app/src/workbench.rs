@@ -1825,7 +1825,9 @@ impl Workbench {
             }
             std::time::Duration::from_millis(ms)
         } else {
-            let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(180);
+            // Off unless asked for: freezing stops an unfocused or covered window's extension host, which upstream never
+            // does, and its thaw cost is not measured (port/notes.md "Cold Freeze against origin/main").
+            let freeze_secs = std::env::var("RSCODE_COLD_FREEZE_SECS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
             if freeze_secs == 0 {
                 return;
             }
