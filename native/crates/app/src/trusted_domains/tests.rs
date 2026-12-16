@@ -81,6 +81,7 @@ fn path_scoped_trust_matches_the_resolved_destination() {
             assert_eq!(trusted(&format!("https://example.com{path}"), &[rule]), expected, "{path:?} {rule}");
         }
     }
+    // l0git: ignore creds_in_url reason: fixture for the test that a userinfo URL is not trusted as its host
     let url = "https://example.com:user@other.example/allowed/../outside";
     assert_eq!([trusted(url, &["https://example.com:*"]), trusted(url, &["*"]), trusted("https://example.com/allowed/../outside", &[])], [false, true, false]);
 }

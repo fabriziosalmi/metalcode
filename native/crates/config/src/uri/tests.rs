@@ -87,6 +87,7 @@ fn to_string_encodes_as_upstream() {
     assert_eq!(parse("http://localhost:8080/far").to_string(false), "http://localhost:8080/far");
     assert_eq!(from("http", "löcalhost:8080", "/far", "", "").to_string(false), "http://l%C3%B6calhost:8080/far");
     assert_eq!(parse("http://foo:bAr@localhost:8080/far").to_string(false), "http://foo:bAr@localhost:8080/far");
+    // l0git: ignore creds_in_url reason: uri.test.ts fixture for the percent-encoding of a non-ASCII userinfo
     assert_eq!(from("http", "föö:bör@löcalhost:8080", "/far", "", "").to_string(false), "http://f%C3%B6%C3%B6:b%C3%B6r@l%C3%B6calhost:8080/far");
     assert_eq!(parse("http://foo:pa:ss@localhost/far").to_string(false), "http://foo:pa%3Ass@localhost/far");
     assert_eq!(parse("http://foo:pa%3Ass@localhost/far").authority, "foo:pa:ss@localhost");
