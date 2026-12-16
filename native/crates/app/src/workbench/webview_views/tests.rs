@@ -48,10 +48,12 @@ fn a_webview_view_shows_in_its_own_container_while_its_when_holds(cx: &mut TestA
     workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_views_request("$registerWebviewViewProvider", &[json!({ "id": "test.views" }), json!("test.web"), json!({})], window, cx)));
 
     assert_eq!(focus_view(cx), Vec::<Value>::new(), "a webview view whose when is false is not shown");
+    assert!(!workbench.read_with(cx, |workbench, _| workbench.session_needs_extension_host()), "nothing keeps the extension host yet");
     drop(workbench.update_in(cx, |workbench, window, cx| workbench.execute_command("_setContext", vec![json!("test.show"), json!(true)], window, cx)));
     draw(cx);
     assert_eq!(focus_view(cx), vec![json!("test.web")]);
     assert!(workbench.read_with(cx, |workbench, _| workbench.view_pane_expanded(PaneContainer::Scm, "test.web")));
+    assert!(workbench.read_with(cx, |workbench, _| workbench.session_needs_extension_host()), "a resolved side bar webview view keeps the window from Cold Freeze");
 
     let badges = |badge: Value, container: &str, cx: &mut VisualTestContext| {
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.handle_webview_views_request("$setWebviewViewBadge", &[json!("webview-view-1"), badge], window, cx)));

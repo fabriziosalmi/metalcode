@@ -1804,18 +1804,19 @@ impl Workbench {
         self.theme.opaque_on_workbench(shell).or_else(|| self.theme.opaque_on_workbench("modernUI.shellBackground")).unwrap_or_else(|| self.color("titleBar.activeBackground"))
     }
 
-    /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
-    /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
-    /// empty here, or `nameLong` when it is empty, with the title decorations.
-    /// Never-Freeze Guard: protects active terminals, active debug sessions, unsaved dirty editors,
-    /// live extension webviews (e.g. Claude Code), and single-window sessions.
+    /// Never-Freeze Guard: a window keeps its extension host while it has a terminal, a debug session, a dirty editor
+    /// or a live extension webview. Editor webview panels and side bar webview views both count: a resolved webview
+    /// view is an entry of `webview_panels` (webview_views.rs `resolve_webview_view`).
+    pub(crate) fn session_needs_extension_host(&self) -> bool {
+        !self.webview_panels.panels.is_empty()
+            || !self.terminal_view.instances.is_empty()
+            || !self.debug.sessions.is_empty()
+            || self.editors.all_editors().any(|e| e.is_dirty())
+    }
+
+    /// The guard above, in a window that is not frozen yet and is not the only one.
     fn can_freeze_session(&self, cx: &Context<Self>) -> bool {
-        !self.session_frozen
-            && cx.windows().len() > 1
-            && self.webview_panels.panels.is_empty()
-            && self.terminal_view.instances.is_empty()
-            && self.debug.sessions.is_empty()
-            && !self.editors.all_editors().any(|e| e.is_dirty())
+        !self.session_frozen && cx.windows().len() > 1 && !self.session_needs_extension_host()
     }
 
     pub(super) fn schedule_cold_freeze(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1905,20 +1906,6 @@ impl Workbench {
         if !self.can_freeze_session(cx) {
             return;
         }
-        let open_paths: Vec<String> = self.editors.all_editors().map(|e| e.document().path.display().to_string()).collect();
-        let workspace_path = self.workspace().and_then(|w| w.folders.first()).map(|f| f.name.clone());
-        let snapshot = serde_json::json!({ "workspace": workspace_path, "openEditors": open_paths }).to_string();
-        if let Some(user_data) = crate::workbench::command_line::USER_DATA.get() {
-            let dir = user_data.join("CachedData/frozen-sessions");
-            if std::fs::create_dir_all(&dir).is_ok() {
-                let id = workspace_path.as_deref().unwrap_or("empty");
-                let hash = format!("{:x}", id.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
-                let path = dir.join(format!("session-{hash}.lz4"));
-                if let Some(compressed) = crate::power::lz4_compress(snapshot.as_bytes()) {
-                    let _ = std::fs::write(path, compressed);
-                }
-            }
-        }
         self.stop_extension_host(cx);
         self.exthost_pid = None;
         self.session_frozen = true;
@@ -1944,6 +1931,9 @@ impl Workbench {
         crate::power::release_free_pages();
     }
 
+    /// windowTitle.ts `getFullWindowTitle` with the macOS `window.title` default
+    /// `${activeEditorShort}${separator}${rootName}${separator}${folderLocation}${separator}${profileName}`, the last two
+    /// empty here, or `nameLong` when it is empty, with the title decorations.
     pub(crate) fn window_title(&self) -> String {
         let root_name = self.workspace().map(Workspace::label).unwrap_or_default();
         let active_editor = self.editors.active().map(|editor| self.editor_name(editor)).unwrap_or_default();
