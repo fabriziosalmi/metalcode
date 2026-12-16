@@ -1,8 +1,7 @@
 name: macOS Release
 
+# MetalCode runs this workflow by hand only: GitHub's runners bill a private repository by the minute (AGENTS.md, MetalCode).
 on:
-  push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+.[0-9]+', 'v[0-9]+.[0-9]+.[0-9]+.[0-9]+-insider']
   workflow_dispatch:
     inputs:
       prerelease:

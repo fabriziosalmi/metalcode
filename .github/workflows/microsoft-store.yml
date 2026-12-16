@@ -1,14 +1,7 @@
 name: Microsoft Store
 
+# MetalCode runs this workflow by hand only: GitHub's runners bill a private repository by the minute (AGENTS.md, MetalCode).
 on:
-  pull_request:
-    paths:
-      - .github/workflows/microsoft-store.yml
-      - port/tools/windows/store.ps1
-      - port/AppIcon.png
-      - port/tools/windows/store*.py
-  release:
-    types: [released]
   workflow_dispatch:
 
 permissions:

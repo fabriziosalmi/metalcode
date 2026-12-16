@@ -1620,6 +1620,8 @@ Not restored: Bun `--smol` for the extension host, which left the host's footpri
 
 The update feed: `port/product.json` `updateUrl`, `downloadUrl` and `releaseNotesUrl` name `fabriziosalmi/metalcode`'s releases, so a MetalCode build is never offered an RSCode release as its update. While that repository is private its feed answers 404, which `update::parse_feed` reads as no update.
 
+The sync with origin/main `d4d9316` (branch `sync/1.151.0`) kept MetalCode's side where the two met: `port/tools/package-app` takes upstream's signed and notarized packaging with MetalCode's names and fallbacks on top, and the README keeps MetalCode's text with upstream's generated blocks. Upstream's `macos.yml` and `windows.yml` run on every version tag, and `microsoft-store.yml` on releases and on pull requests that touch it: in MetalCode they run by hand only, like `ci.yml`, since a tag here would start a billed macOS build that signs with RSCode's secrets, which this repository does not hold.
+
 ## MetalCode sprints, verification
 
 Verification of HEAD `9c3d304` on the 16 GB Apple M4 Pro MacBook (macOS arm64), before merging `origin/main` (394 upstream commits).
