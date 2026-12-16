@@ -1,39 +1,46 @@
 <p align="center">
-  <img src="port/assets/icon.png" alt="" width="128" height="128">
+  <img src="port/AppIcon.icon/Assets/metalcode.png" alt="" width="128" height="128">
 </p>
 
-<h1 align="center">RSCode</h1>
+<h1 align="center">MetalCode</h1>
 
 <p align="center">
-  Visual Studio Code, rebuilt in Rust
+  A macOS build of RSCode: Visual Studio Code 1.151.0 rebuilt in Rust
 </p>
 
 <p align="center">
-  <a href="https://github.com/rokartur/rscode/releases/latest"><b>Download</b></a>
+  <a href="https://github.com/fabriziosalmi/metalcode/releases/latest"><b>Download</b></a>
   &nbsp;·&nbsp;
-  <a href="#benchmark">Benchmark</a>
+  <a href="#memory">Memory</a>
   &nbsp;·&nbsp;
   <a href="#coverage">Coverage</a>
-  &nbsp;·&nbsp;
-  <a href="#translation">Translation</a>
   &nbsp;·&nbsp;
   <a href="#build">Build</a>
 </p>
 
-![RSCode with the VS Code source open, dark theme](port/assets/screenshot.png)
+MetalCode is a fork of [RSCode](https://github.com/rokartur/rscode) by Artur Rok, which rebuilds VS Code 1.151.0 as a native app in Rust on [GPUI](https://www.gpui.rs). The workbench, editor and services are Rust; extensions run unchanged in VS Code's own extension host, on Bun. Extensions come from Open VSX.
 
-VS Code 1.151.0 rebuilt as a native app in Rust on [GPUI](https://www.gpui.rs). The workbench, editor and services are Rust; extensions run unchanged in VS Code's own extension host, on Bun. Same look, keyboard, mouse, settings and extension API, checked part by part against the upstream source. Not a fork: this repository holds the port only, and VS Code is a plain checkout of its release tag that the build reads and never edits.
+MetalCode follows RSCode's main branch and targets macOS on Apple silicon only. What it changes:
 
-Extensions come from Open VSX, and more VS Code galleries can be added as stores.
+- Its own app: the name MetalCode, its icon, the bundle identifier `com.fabriziosalmi.metalcode`, the data folder `~/.metalcode`, and updates from this repository's releases instead of RSCode's.
+- A file watch whose FSEvents stream fails to start returns an error instead of crashing the app: notify 9.0.0 freed the stream's context twice. The fixed copy is in [native/vendor/notify](native/vendor/notify).
+- A crashed extension host starts again on its own; after the third crash within 5 minutes the window asks first, as VS Code does.
+- macOS tuning for several windows open at once, measured below. Cold Freeze, which stops the extension host of a window that stays unfocused or covered, is off by default: `RSCODE_COLD_FREEZE_SECS=<seconds>` turns it on.
 
-Builds for macOS, Linux and Windows.
+The decisions behind each change, and what was measured, are in [port/notes.md](port/notes.md).
 
-> [!WARNING]
-> Download RSCode only from the [official releases](https://github.com/rokartur/rscode/releases) or [rscode.app](https://rscode.app). `rscode.dev` and `rscode.org` are not affiliated with this project in any way: do not download or run any files from those domains.
+## Memory
 
-## Benchmark
+Six windows, each on a different real repository, in one MetalCode process, on a Mac mini M4 with 16 GB: `SESSIONS=6 port/tools/bench-sessions`, medians of 5 runs, against RSCode's main branch at `abd1bf2`.
 
-[Compare RSCode with VS Code and Zed in the latest release notes](https://github.com/rokartur/rscode/releases/latest).
+| | RSCode | MetalCode | MetalCode with Cold Freeze |
+|---|---:|---:|---:|
+| Footprint of the six windows | 691 MiB | 669 MiB | 380 MiB |
+| Added by each window after the first | 108 MiB | 102 MiB | 30 MiB |
+| Processes | 7 | 7 | 3 |
+| Idle CPU | 2.33% | 2.26% | 0.65% |
+
+The Cold Freeze column needs every window but one to be unfocused or covered long enough to freeze. The time a frozen window takes to come back has not been measured yet.
 
 ## Coverage
 
@@ -136,21 +143,9 @@ The [offline inventory](port/tools/readme-translation.ts) compares the core UI w
 </details>
 <!-- translation:end -->
 
-## Cost
-
-AI agents made 145,096 model calls across 1,997 sessions from November 23 to December 11, 2026. The [estimated cost by model](port/results/cost.md) totals **$10,434** at OpenRouter list prices.
-
-![Reading 17.4 billion cached tokens cost $3,452. At the full input price the same tokens would cost $70,000.](port/assets/cost.svg)
-
 ## Download
 
-[Releases](https://github.com/rokartur/rscode/releases):
-
-- macOS: `darwin-arm64` for Apple silicon, `darwin-x64` for Intel. Signed, notarized, updates itself. Or install with [Homebrew](https://brew.sh): `brew install --cask rscode`.
-- Linux: `linux-x64` and `linux-arm64` Debian packages (`.deb`), RPM packages (`.rpm`), archives (`.tar.gz`) and AppImages (`.AppImage`), glibc 2.39 or newer: Ubuntu 24.04, Debian 13. The `.deb` and the `.rpm` install what they need and put `rscode` on PATH (`sudo apt install ./RSCode-<version>-linux-x64.deb`, `sudo dnf install ./RSCode-<version>-linux-x64.rpm`); the archive and the AppImage need WebKitGTK 4.1, GTK 3 and OpenSSL 3 installed (Ubuntu, Debian: `sudo apt install libwebkit2gtk-4.1-0 libgtk-3-0t64 libssl3t64`; Fedora: `sudo dnf install webkit2gtk4.1 gtk3 'libssl.so.3()(64bit)'`). A preview: webviews in X11 sessions only (WebKitGTK 4.1), no self-update, the rest in the "M23 Linux" rows of [port/ledger.md](port/ledger.md).
-- Windows: `win32-x64` and `win32-arm64` user setups (`RSCodeUserSetup-<arch>-<version>.exe`) and zips. Unsigned, so SmartScreen warns on the first run. The user setup adds `rscode` to PATH and updates itself; the zip links to the download.
-- Flatpak and Snap previews are available as build targets in the [Linux workflow](.github/workflows/linux.yml). See [local installation and permissions](docs/packaging.md#flatpak-and-snap-previews). Store publication is pending.
-- Nix: [flake.nix](flake.nix) packages the Linux archives and moves to each release once that release builds ([update-flake.yml](.github/workflows/update-flake.yml)). Run it with `nix run github:rokartur/rscode`, or install `packages.<system>.default` from a NixOS or Home Manager configuration.
+[Releases](https://github.com/fabriziosalmi/metalcode/releases): `MetalCode-<version>-darwin-arm64.dmg` for Apple silicon. The app is signed ad hoc and not notarized: the first time, open it from Finder with right-click, Open. It updates itself from this repository's releases.
 
 ## Build
 
@@ -162,15 +157,15 @@ git clone --branch 1.151.0 --depth 1 https://github.com/microsoft/vscode upstrea
 cargo install cargo-gc --version 0.2.0 --locked
 bun port/tools/build-exthost
 (cd native && cargo gc build --release -p app)
-native/target/release/rscode
+port/tools/package-app
 ```
 
-[CI](.github/workflows/ci.yml) runs the ledger, README coverage and license checks, and `cargo test --workspace` on macOS arm64 and Linux x64 and arm64, on every push to main and pull request. Windows runs by hand in [windows.yml](.github/workflows/windows.yml) while it is paused.
+`port/tools/package-app` writes `native/target/MetalCode.app` and the update archive next to it. Before a release: `cargo gc clippy --workspace --all-targets --locked -- -D warnings` in `native`, and `port/tools/cargo-test -p app`.
 
-`port/tools/package-app` (macOS) and `port/tools/package-linux` make the release app. How the work is tracked and checked: [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md). Community rules: [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+How the port is tracked and checked: [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
 
 ## License
 
-[Apache-2.0](LICENSE.txt): the port by Artur Rok, derived from VS Code by Microsoft, whose MIT notice [NOTICE.txt](NOTICE.txt) keeps. Third-party notices: VS Code's `ThirdPartyNotices.txt` in `upstream/`, which the packaged app ships with the licenses of the packages it adds.
+[Apache-2.0](LICENSE.txt): the port by Artur Rok, derived from VS Code by Microsoft, whose MIT notice [NOTICE.txt](NOTICE.txt) keeps; the MetalCode changes by Fabrizio Salmi. Third-party notices: VS Code's `ThirdPartyNotices.txt` in `upstream/`, which the packaged app ships with the licenses of the packages it adds.
 
-<sub>Not affiliated with Microsoft. Visual Studio Code is a trademark of Microsoft.</sub>
+<sub>Not an official RSCode build. Not affiliated with Microsoft. Visual Studio Code is a trademark of Microsoft.</sub>
