@@ -68,3 +68,4 @@ This repository is MetalCode, a fork of RSCode: `origin` is RSCode (`rokartur/rs
 - Upstream sync: a branch `sync/<VS Code version>` from `main` that merges `origin/main`, through a pull request like any other change. What the merge drops from MetalCode goes in `port/notes.md`.
 - Releases: the tag `v<display version>` goes on a commit of `main` only, after `fab ship --repo rscode-ng` gives a valid receipt for that commit, and the release app is built from that commit. `port/product.json` `release` is bumped in a pull request before.
 - Release archives, backups of installed builds and measurement runs stay outside the repository, never under `native/target`.
+- CI (`.github/workflows/ci.yml`) runs by hand only (`gh workflow run ci.yml -R fabriziosalmi/metalcode --ref <branch>`): GitHub's macOS runners bill a private repository by the minute.
