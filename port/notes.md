@@ -1581,3 +1581,23 @@ A memory soak (`port/tools/memory-soak`, MODE=all, 2026-12-16) ended with SIGBUS
 The fix is in the vendored copy (`native/vendor/README.md`): the NULL branch no longer releases the context. `fsevent::tests::stream_create_failure_releases_the_context_once` points a watch's stream path at a 5000-byte root and restarts the stream 64 times: without the change the test process dies with SIGBUS on the first restart, with it every restart returns `WatchStartFailed`; notify's 55 other fsevent tests pass. If FSEvents ever returned NULL without calling `release`, the context (three `Arc`s and a mask) leaks instead of being freed twice.
 
 Open: which root made `FSEventStreamCreate` fail in the soak. `files::watcher::start` registers only a path `std::fs::metadata` reads, so a root over `PATH_MAX` should not reach notify from there.
+
+## Cold Freeze against origin/main, six sessions in one process
+
+`port/tools/bench-sessions` before a05367c put the user data under macOS `$TMPDIR`, where `1.151.0-main.sock` is 105 bytes, over `sun_path`'s 104: origin/main, which has no short-socket fallback, opened each of the six sessions in its own process with its own extension host (12 processes), and `leaks` read only the first process, one window. Those runs (origin 960 MiB, 161 MiB per session, 12 leaks) do not compare with a user's default path (63 bytes), where the handoff works.
+
+Again on 2026-12-16 with a05367c's harness, mini 1 (M4, 16 GB, load 1.4 to 2.0), `RSCode-origin.app` (abd1bf2) and `RSCode-sync.app` (7f5f4d4), both release builds against VS Code 1.151.0, six repositories, five runs each, medians (min..max). Predictions written before the run: origin 7 processes, 650 to 760 MiB, 95 to 120 MiB per session; sync without freeze about 669 MiB; with freeze about 379 MiB, about -45%.
+
+| | origin/main | sync, freeze off (`RSCODE_FREEZE_DELAY_MS=0`) | sync, freeze on (2000 ms) |
+|---|---|---|---|
+| Footprint after six sessions | 691 MiB (689..696) | 669 MiB (668..671) | 380 MiB (378..382) |
+| Marginal footprint per session | 108 MiB (104..109) | 102 MiB (101..103) | 30 MiB (29..30) |
+| Processes | 7 | 7 | 3 |
+| Idle CPU | 2.33% (2.25..2.37) | 2.26% (2.23..2.32) | 0.65% (0.54..0.66) |
+| Idle wakeups per second | 32.2 | 33.4 | 8.7 |
+| Leaks (`leaks`, the one app process) | 62 (57..62) | 62 (61..62) | 57 (48..61) |
+| vmmap dirty | 210.9 MiB | 211.8 MiB | 206.8 MiB |
+
+Without freezing, the MetalCode sprints save 22 MiB of 691 (3%) and no idle CPU; Cold Freeze, which suspends the extension hosts of unfocused windows, saves 311 MiB (45%) and 72% of the idle CPU. origin/main is already under the 110 MiB per session target. The leaks are the same three stacks in both builds (`open_window` → `Workbench::new`, a `format!` string per window, 4,000 bytes for six windows), measured again on the laptop with `MallocStackLogging=1`.
+
+Not measured: the time to thaw a frozen window on focus, and what an extension in a frozen window misses meanwhile (a terminal, a language server, an agent's webview). Freezing an unfocused window's extension host is not upstream behaviour: it stays out of the 1:1 port until those are measured and decided.
