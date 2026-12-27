@@ -206,8 +206,40 @@ fn install_panic_hook() {
     }));
 }
 
+/// node.cc `PlatformInit` ("Raise the open file descriptor limit"), which VS Code's main process runs: the soft
+/// RLIMIT_NOFILE goes to the hard limit, or as high as `setrlimit` takes below 2^20 when the hard limit is
+/// infinite. launchd starts an app with 256, which the FSEvents streams of the file watchers outgrow: out of
+/// descriptors, FSEventStreamCreate closed fd 0, a guarded SQLite descriptor by then, and the kernel killed the app
+/// (EXC_GUARD, port/notes.md "FSEvents out of descriptors"). Zed raises it too (`util::increase_open_file_limit`).
+#[cfg(unix)]
+fn raise_open_file_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: `limit` is a local rlimit that getrlimit writes during the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 || limit.rlim_cur == limit.rlim_max {
+        return;
+    }
+    let (mut min, mut max): (libc::rlim_t, libc::rlim_t) = match limit.rlim_max {
+        libc::RLIM_INFINITY => (limit.rlim_cur, 1 << 20),
+        hard => (hard, hard),
+    };
+    loop {
+        limit.rlim_cur = min + (max - min) / 2;
+        // SAFETY: `limit` is a local rlimit that setrlimit reads during the call.
+        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+            max = limit.rlim_cur;
+        } else {
+            min = limit.rlim_cur;
+        }
+        if min + 1 >= max {
+            break;
+        }
+    }
+}
+
 fn main() -> anyhow::Result<()> {
     install_panic_hook();
+    #[cfg(unix)]
+    raise_open_file_limit();
     perf::mark("code/didStartMain");
     let args: Vec<String> = std::env::args().collect();
     let cli_start = cli::is_cli_start(std::env::var_os("ELECTRON_RUN_AS_NODE").is_some(), &args);

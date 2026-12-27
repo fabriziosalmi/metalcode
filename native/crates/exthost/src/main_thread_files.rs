@@ -722,4 +722,71 @@ mod tests {
         assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
         assert_eq!(reported.try_iter().count(), 1);
     }
+
+    const WATCH_THREADS_CHILD: &str = "EXTHOST_WATCH_THREADS_CHILD";
+
+    /// The threads of this process, from `ps -M` (one line per thread after the header).
+    fn thread_count() -> usize {
+        let output = std::process::Command::new("ps").args(["-M", "-p", &std::process::id().to_string()]).output().unwrap();
+        String::from_utf8_lossy(&output.stdout).lines().count() - 1
+    }
+
+    /// The child: 200 rounds of a correlated flat watch (a watcher of its own), an uncorrelated recursive one (the
+    /// session's watcher) and a `vscode-userdata` one (a watcher of its own), each unwatched; prints the threads
+    /// after the first round and after the last.
+    fn watch_unwatch_child() {
+        let settings = Arc::new(Mutex::new(Settings::load(Registry::with_extensions(&[]), PathBuf::from("/nonexistent/User"), None)));
+        let folder = std::env::temp_dir().join(format!("watch-unwatch-{}", std::process::id()));
+        let file = folder.join("watched.txt");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        let main_thread = MainThreadFiles::new(&FileChanges::default(), &[], settings, crate::Inbox::default().waker(), Arc::new(|_: &_| {}));
+        let (host, _peer) = crate::ExtensionHost::silent(crate::Inbox::default());
+        let mut session = Session::new(host);
+        session.files = Some(main_thread);
+        let user_data = json!({ "$mid": 1, "scheme": files::user_data::SCHEME, "authority": "", "path": file.to_string_lossy(), "query": "" });
+        let mut round = |round: u64| {
+            for (offset, uri, recursive, correlate) in [(0, file_uri(&file), false, true), (1, file_uri(&folder), true, false), (2, user_data.clone(), false, false)] {
+                let watch_session = round * 3 + offset;
+                let args = [json!("ext.id"), json!(watch_session), uri, json!({ "recursive": recursive }), json!(correlate)].map(Arg::Json);
+                assert!(matches!(serve(&mut session, 1, "$watch", &args), Message::ReplyOk { .. }));
+                let args = [json!(watch_session)].map(Arg::Json);
+                assert!(matches!(serve(&mut session, 1, "$unwatch", &args), Message::ReplyOk { .. }));
+            }
+        };
+        let settle = || std::thread::sleep(Duration::from_millis(500));
+        round(0);
+        settle();
+        let first = thread_count();
+        for index in 1..200 {
+            round(index);
+        }
+        settle();
+        let last = thread_count();
+        let correlated = files(&mut session).correlated.len();
+        std::fs::remove_dir_all(&folder).unwrap();
+        println!("threads first {first} last {last} correlated {correlated}");
+    }
+
+    /// Crash of 2026-12-27 (port/notes.md "FSEvents out of descriptors"): 15 `file-watcher` threads were alive. An
+    /// extension's `$watch` and `$unwatch`, repeated, leave the threads as they were: each unwatched watcher's
+    /// threads end, and no correlated watcher is kept.
+    #[test]
+    fn repeated_watch_and_unwatch_keep_the_threads() {
+        if std::env::var(WATCH_THREADS_CHILD).is_ok() {
+            return watch_unwatch_child();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "main_thread_files::tests::repeated_watch_and_unwatch_keep_the_threads", "--nocapture", "--test-threads=1"])
+            .env(WATCH_THREADS_CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{}: {stdout}{}", output.status, String::from_utf8_lossy(&output.stderr));
+        let line = stdout.find("threads ").and_then(|at| stdout[at..].lines().next()).unwrap_or_default();
+        let numbers: Vec<usize> = line.split(' ').filter_map(|word| word.parse().ok()).collect();
+        let [first, last, correlated] = numbers[..] else { panic!("no result: {stdout}") };
+        assert!(last <= first, "threads grew from {first} to {last} over 200 rounds of watch and unwatch");
+        assert_eq!(correlated, 0);
+    }
 }

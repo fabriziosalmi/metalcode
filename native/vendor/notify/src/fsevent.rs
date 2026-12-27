@@ -800,6 +800,15 @@ impl FsEventWatcher {
         // Already held unless an earlier stream failed to start and gave it back.
         self.reserve_roots(stream_paths.iter().count())?;
 
+        // Out of descriptors, FSEventStreamCreate's cleanup closes fd 0 (`descriptors_for_stream`): refuse first.
+        let needed = descriptors_for_stream(self.stream_roots().map(|(path, _)| path.as_path()));
+        if let Some(free) = free_descriptors()
+            && free < needed
+        {
+            log::error!("refusing to start an FSEvents stream: it needs up to {needed} descriptors and {free} are free");
+            return Err(Error::io(std::io::Error::from_raw_os_error(libc::EMFILE)));
+        }
+
         // The stream owns the callback context. Creation and spawn failures clean it up;
         // panics before cleanup can still leak it.
         let recursive_info = Arc::new(Mutex::new(
@@ -843,6 +852,7 @@ impl FsEventWatcher {
             // when it returns NULL: with an empty path array or a root longer than FSEvents takes,
             // `release` runs once before the call returns. Releasing it here freed it twice.
             log::error!("FSEventStreamCreate returned NULL");
+            reopen_standard_descriptors();
             return Err(Error::new(ErrorKind::WatchStartFailed));
         }
 
@@ -983,6 +993,54 @@ fn fsevents_path_budget() -> Option<usize> {
     }
     let soft = usize::try_from(limit.rlim_cur).ok()?;
     Some(soft / 12)
+}
+
+/// At most what FSEventStreamCreate opens for a stream of `roots`: a kqueue, and with WatchRoot a descriptor for
+/// each root and for each of its parents (`_FSEventStreamCreate` → `watch_path`, `watch_all_parents`, macOS 26.3),
+/// plus a margin for other threads. Out of descriptors (EMFILE), `_FSEventStreamDeallocate` closes the root
+/// descriptor of every root it had not reached yet, still 0: `close(0)`, which the kernel answers with EXC_GUARD
+/// when fd 0 is a guarded descriptor (libsqlite3's database took the slot in the crash of 2026-12-27).
+fn descriptors_for_stream<'a>(roots: impl Iterator<Item = &'a Path>) -> usize {
+    const MARGIN: usize = 8;
+    1 + MARGIN + roots.map(|root| root.components().count() + 1).sum::<usize>()
+}
+
+/// RLIMIT_NOFILE's soft limit less the descriptors the process holds; `None` when either is unknown.
+fn free_descriptors() -> Option<usize> {
+    let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return None;
+    }
+    let soft = usize::try_from(limit.rlim_cur).unwrap_or(usize::MAX);
+    let pid = unsafe { libc::getpid() };
+    let entry = std::mem::size_of::<libc::proc_fdinfo>();
+    // With no buffer, the size the descriptor table needs, with room to spare.
+    let size = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if size <= 0 {
+        return None;
+    }
+    let mut fds = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; size as usize / entry];
+    let filled = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, fds.as_mut_ptr().cast(), (fds.len() * entry) as libc::c_int) };
+    if filled <= 0 {
+        return None;
+    }
+    Some(soft.saturating_sub(filled as usize / entry))
+}
+
+/// node.cc `PlatformInit`: fds 0 to 2 that are closed are opened on /dev/null again, so the next descriptor the
+/// process opens, maybe a guarded one, does not take their slot (and the next `close(0)` of a failing
+/// FSEventStreamCreate closes /dev/null, not it).
+fn reopen_standard_descriptors() {
+    for fd in 0..=2 {
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EBADF) {
+            continue;
+        }
+        let null = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR) };
+        // Another thread took the slot meanwhile: leave it to that thread.
+        if null >= 0 && null != fd {
+            unsafe { libc::close(null) };
+        }
+    }
 }
 
 unsafe extern "C-unwind" fn callback(
@@ -3387,5 +3445,142 @@ mod tests {
             let error = watcher.restart().unwrap_err();
             assert!(matches!(error.kind, ErrorKind::WatchStartFailed), "{error:?}");
         }
+    }
+
+    const FD0_CHILD: &str = "NOTIFY_FD0_CHILD";
+
+    // libsystem_kernel's `change_fdguard_np` (xnu `sys/guarded.h`), the SPI libsqlite3 guards its database
+    // descriptors with (guard 0x08fd4dbfade2dead).
+    unsafe extern "C" {
+        fn change_fdguard_np(
+            fd: libc::c_int,
+            guard: *const u64,
+            guardflags: libc::c_uint,
+            nguard: *const u64,
+            nguardflags: libc::c_uint,
+            fdflagsp: *mut libc::c_int,
+        ) -> libc::c_int;
+    }
+    const GUARD_CLOSE: libc::c_uint = 1 << 0;
+    const GUARD_DUP: libc::c_uint = 1 << 1;
+
+    fn fd0_identity() -> Option<(u64, u64)> {
+        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+        (unsafe { libc::fstat(0, &mut stat) } == 0).then(|| (stat.st_dev as u64, stat.st_ino))
+    }
+
+    /// The child: a watch of `roots` deep folders (FSEvents opens a descriptor for each parent) with only `free`
+    /// descriptors left below RLIMIT_NOFILE. With `guard`, fd 0 is guarded as libsqlite3 guarded the database that
+    /// held fd 0 in the crash of 2026-12-27, so a `close(0)` kills the process (EXC_GUARD). Prints whether fd 0 is
+    /// the descriptor it was, and the watches' results.
+    fn descriptor_exhaustion_child(free: usize, roots: usize, guard: bool) {
+        let before = fd0_identity();
+        let dir = tempfile::tempdir().unwrap();
+        let roots: Vec<PathBuf> = (0..roots)
+            .map(|root| {
+                let path = (0..8).fold(dir.path().join(format!("r{root}")), |path, depth| path.join(format!("d{depth}")));
+                std::fs::create_dir_all(&path).unwrap();
+                path.canonicalize().unwrap()
+            })
+            .collect();
+        let mut watcher = FsEventWatcher::new(|_| {}, Config::default()).unwrap();
+        if guard {
+            let id: u64 = 0x08fd4dbfade2dead;
+            let mut flags = 0;
+            let guarded = unsafe { change_fdguard_np(0, std::ptr::null(), 0, &id, GUARD_CLOSE | GUARD_DUP, &mut flags) };
+            assert_eq!(guarded, 0, "change_fdguard_np: {}", std::io::Error::last_os_error());
+        }
+        let mut limit = unsafe { std::mem::zeroed::<libc::rlimit>() };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+        limit.rlim_cur = 256;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+        // Every free descriptor below the limit, then `free` of them back.
+        let mut held = Vec::new();
+        loop {
+            let fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+            if fd < 0 {
+                break;
+            }
+            held.push(fd);
+        }
+        for fd in held.drain(held.len().saturating_sub(free)..) {
+            unsafe { libc::close(fd) };
+        }
+        let results: Vec<_> = roots
+            .iter()
+            .map(|root| watcher.watch(root, RecursiveMode::NonRecursive).map_err(|error| format!("{:?}", error.kind)))
+            .collect();
+        for fd in held {
+            unsafe { libc::close(fd) };
+        }
+        let kept = fd0_identity() == before;
+        println!("fd0 {} {results:?}", if kept { "kept" } else { "lost" });
+    }
+
+    /// FSEvents opens a descriptor for each root and for each of its parents, and a kqueue, as it creates a
+    /// stream (`_FSEventStreamCreate` → `watch_path`, `watch_all_parents`). Out of descriptors (EMFILE), its
+    /// cleanup (`_FSEventStreamDeallocate`) closes the root descriptor of every root it did not reach, still 0:
+    /// `close(0)`, the crash of 2026-12-27 (EXC_GUARD on a guarded fd 0 in `FsEventWatcher::restart`). Every count
+    /// of free descriptors leaves fd 0 as it was, and a guarded fd 0 does not kill the process.
+    #[test]
+    fn running_out_of_descriptors_leaves_fd0_alone() {
+        if let Ok(args) = std::env::var(FD0_CHILD) {
+            let args: Vec<usize> = args.split(',').map(|arg| arg.parse().unwrap()).collect();
+            return descriptor_exhaustion_child(args[0], args[1], args[2] == 1);
+        }
+        let mut failures = Vec::new();
+        for guard in [false, true] {
+            for roots in [1, 3] {
+                for free in 0..40 {
+                    let output = std::process::Command::new(std::env::current_exe().unwrap())
+                        .args(["--exact", "fsevent::tests::running_out_of_descriptors_leaves_fd0_alone", "--nocapture", "--test-threads=1"])
+                        .env(FD0_CHILD, format!("{free},{roots},{}", guard as u8))
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                        .unwrap();
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    let line = stdout.find("fd0 ").and_then(|at| stdout[at..].lines().next()).unwrap_or("no result");
+                    let result = format!("guard={guard} roots={roots} free={free}: {} {line}", output.status);
+                    println!("{result}");
+                    if !output.status.success() || !line.starts_with("fd0 kept") {
+                        failures.push(result);
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The child: fd 0 closed as a failing FSEventStreamCreate closes it, then the next descriptor opened.
+    fn reopen_child() {
+        let null = std::fs::metadata("/dev/null").unwrap();
+        unsafe { libc::close(0) };
+        reopen_standard_descriptors();
+        let next = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
+        let mut stat = unsafe { std::mem::zeroed::<libc::stat>() };
+        assert_eq!(unsafe { libc::fstat(0, &mut stat) }, 0);
+        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::io::AsRawFd;
+        println!("fd0 rdev {} null {} next {}", stat.st_rdev, null.rdev(), next.as_raw_fd());
+    }
+
+    /// node.cc `PlatformInit`: a closed fd 0 is /dev/null again, so the next descriptor does not take slot 0.
+    #[test]
+    fn a_closed_fd0_is_dev_null_again() {
+        if std::env::var(FD0_CHILD).is_ok() {
+            return reopen_child();
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "fsevent::tests::a_closed_fd0_is_dev_null_again", "--nocapture", "--test-threads=1"])
+            .env(FD0_CHILD, "reopen")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let line = stdout.find("fd0 ").and_then(|at| stdout[at..].lines().next()).unwrap_or("no result");
+        let fields: Vec<&str> = line.split(' ').collect();
+        assert!(output.status.success(), "{}: {stdout}", output.status);
+        assert_eq!(fields.get(2), fields.get(4), "fd 0 is not /dev/null: {line}");
+        assert_ne!(fields.get(6), Some(&"0"), "the next descriptor took slot 0: {line}");
     }
 }
