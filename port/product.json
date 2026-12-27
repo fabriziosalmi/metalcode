@@ -10,7 +10,7 @@
 	"updateUrl": "https://github.com/fabriziosalmi/metalcode/releases",
 	"downloadUrl": "https://github.com/fabriziosalmi/metalcode/releases/latest",
 	"releaseNotesUrl": "https://github.com/fabriziosalmi/metalcode/releases",
-	"release": 2,
+	"release": 3,
 	"extensionEnabledApiProposals": {
 		"mrleemurray.theme-2026": [
 			"css"
