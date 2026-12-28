@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install packaged RSCode.app (darwin-arm64) locally and/or deploy to remote Mac minis over SSH/Tailscale.
+# Install packaged MetalCode.app (darwin-arm64) locally and/or deploy to remote Mac minis over SSH/Tailscale.
 # Usage:
 #   port/tools/deploy-macos-fleet --local
 #   port/tools/deploy-macos-fleet host1 host2 ...
@@ -13,8 +13,8 @@ CLI_BIN="${CLI_BIN:-$HOME/.local/bin/metalcode}"
 
 usage() {
     echo "Usage: $0 [--local] [ssh-host ...]" >&2
-    echo "  --local     Install $APP_SRC to /Applications/RSCode.app and symlink $CLI_BIN" >&2
-    echo "  ssh-host    Copy $ZIP_SRC via scp and install to /Applications/RSCode.app on each remote Mac" >&2
+    echo "  --local     Install $APP_SRC to /Applications/MetalCode.app and symlink $CLI_BIN" >&2
+    echo "  ssh-host    Copy $ZIP_SRC via scp and install to /Applications/MetalCode.app on each remote Mac" >&2
     exit 1
 }
 

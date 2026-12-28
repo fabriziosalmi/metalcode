@@ -1,6 +1,8 @@
 # Contributing to RSCode
 
-RSCode is a 1:1 port of VS Code 1.151.0 to Rust and [GPUI](https://www.gpui.rs): the same look, keyboard, mouse, settings, extension API and tests. The port lives in `native/` (Rust) and `port/` (tools, ledger, notes, patches). Upstream VS Code is a plain checkout of its `1.150.0` tag in `upstream/` and is never edited: the few changes the extension host needs are `port/patches/*.patch`, applied to a build copy, and the port's product settings are `port/product.json`.
+This repository is MetalCode, a macOS distribution of RSCode. Open issues and pull requests for MetalCode in [fabriziosalmi/metalcode](https://github.com/fabriziosalmi/metalcode); a change that belongs to the port itself is welcome upstream in [rokartur/rscode](https://github.com/rokartur/rscode) too. The rest of this guide is RSCode's and applies to both.
+
+RSCode is a 1:1 port of VS Code 1.151.0 to Rust and [GPUI](https://www.gpui.rs): the same look, keyboard, mouse, settings, extension API and tests. The port lives in `native/` (Rust) and `port/` (tools, ledger, notes, patches). Upstream VS Code is a plain checkout of its `1.151.0` tag in `upstream/` and is never edited: the few changes the extension host needs are `port/patches/*.patch`, applied to a build copy, and the port's product settings are `port/product.json`.
 
 ## Setup
 

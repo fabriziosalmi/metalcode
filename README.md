@@ -5,11 +5,13 @@
 <h1 align="center">MetalCode</h1>
 
 <p align="center">
-  A macOS build of RSCode: Visual Studio Code 1.151.0 rebuilt in Rust
+  Visual Studio Code 1.151.0, rebuilt natively in Rust, for macOS on Apple silicon
 </p>
 
 <p align="center">
   <a href="https://github.com/fabriziosalmi/metalcode/releases/latest"><b>Download</b></a>
+  &nbsp;·&nbsp;
+  <a href="#what-metalcode-changes">What MetalCode changes</a>
   &nbsp;·&nbsp;
   <a href="#memory">Memory</a>
   &nbsp;·&nbsp;
@@ -18,20 +20,29 @@
   <a href="#build">Build</a>
 </p>
 
-MetalCode is a fork of [RSCode](https://github.com/rokartur/rscode) by Artur Rok, which rebuilds VS Code 1.151.0 as a native app in Rust on [GPUI](https://www.gpui.rs). The workbench, editor and services are Rust; extensions run unchanged in VS Code's own extension host, on Bun. Extensions come from Open VSX.
+MetalCode is a macOS distribution of [RSCode](https://github.com/rokartur/rscode) by Artur Rok, which rebuilds VS Code 1.151.0 as a native application in Rust on [GPUI](https://www.gpui.rs). The workbench, the editor and the services are Rust. Extensions run unchanged in VS Code's own extension host, on Bun, and install from [Open VSX](https://open-vsx.org).
 
-MetalCode follows RSCode's main branch and targets macOS on Apple silicon only. What it changes:
+MetalCode follows RSCode's main branch and adds the changes below. Everything else, and the credit for it, belongs to RSCode.
 
-- Its own app: the name MetalCode, its icon, the bundle identifier `com.fabriziosalmi.metalcode`, the data folder `~/.metalcode`, and updates from this repository's releases instead of RSCode's.
-- A file watch whose FSEvents stream fails to start returns an error instead of crashing the app: notify 9.0.0 freed the stream's context twice. The fixed copy is in [native/vendor/notify](native/vendor/notify).
-- A crashed extension host starts again on its own; after the third crash within 5 minutes the window asks first, as VS Code does.
-- macOS tuning for several windows open at once, measured below. Cold Freeze, which stops the extension host of a window that stays unfocused or covered, is off by default: `RSCODE_COLD_FREEZE_SECS=<seconds>` turns it on.
+## Download
+
+Get `MetalCode-<version>-darwin-arm64.dmg` from the [latest release](https://github.com/fabriziosalmi/metalcode/releases/latest). It needs macOS 13 or later on Apple silicon. The app is signed with a Developer ID and notarized by Apple, so it opens with a double click, and it updates itself from this repository's releases.
+
+To check a download, compare its SHA-256 (`shasum -a 256 <file>`) with the digest GitHub lists for that file in the release, and after installing run `spctl -a -vv /Applications/MetalCode.app`, which must report `source=Notarized Developer ID`.
+
+## What MetalCode changes
+
+- **Its own application.** The name MetalCode, its icon, the bundle identifier `com.fabriziosalmi.metalcode`, the data folder `~/.metalcode`, and updates from this repository's releases instead of RSCode's. It can be installed next to RSCode.
+- **File watching that cannot take the app down.** A watch whose FSEvents stream fails to start returns an error instead of crashing (notify 9.0.0 freed the stream's context twice). A watch that runs out of file descriptors no longer lets FSEvents close descriptor 0, which macOS punished with `EXC_GUARD` when that descriptor belonged to a SQLite database; the watcher checks for free descriptors first, and the app raises its open file limit at startup as VS Code does. The fixed notify is in [native/vendor/notify](native/vendor/notify).
+- **An extension host that recovers.** A crashed extension host starts again on its own. After the third crash within 5 minutes the window asks first, with Start Extension Bisect, Restart Extension Host and Learn More, as VS Code does.
+- **Tuning for many windows in one process.** Lower memory and idle CPU per additional window, measured below. Cold Freeze, which stops the extension host of a window that stays unfocused or covered while other windows are open, is off by default: set `RSCODE_COLD_FREEZE_SECS=<seconds>` to turn it on.
+- **Notarized releases.** Each release is built from a commit of `main` that passes clippy and the workspace tests, then signed with a Developer ID and notarized.
 
 The decisions behind each change, and what was measured, are in [port/notes.md](port/notes.md).
 
 ## Memory
 
-Six windows, each on a different real repository, in one MetalCode process, on a Mac mini M4 with 16 GB: `SESSIONS=6 port/tools/bench-sessions`, medians of 5 runs, against RSCode's main branch at `abd1bf2`.
+Six windows, each on a different repository, in one process, on a Mac mini M4 with 16 GB: `SESSIONS=6 port/tools/bench-sessions`, medians of 5 runs, against RSCode's main branch at `abd1bf2` (port/notes.md, "Cold Freeze against origin/main, six sessions in one process").
 
 | | RSCode | MetalCode | MetalCode with Cold Freeze |
 |---|---:|---:|---:|
@@ -40,7 +51,7 @@ Six windows, each on a different real repository, in one MetalCode process, on a
 | Processes | 7 | 7 | 3 |
 | Idle CPU | 2.33% | 2.26% | 0.65% |
 
-The Cold Freeze column needs every window but one to be unfocused or covered long enough to freeze. The time a frozen window takes to come back has not been measured yet.
+The Cold Freeze column needs every window but one to be unfocused or covered long enough to freeze. The time a frozen window takes to come back has not been measured yet, which is why Cold Freeze is off by default.
 
 ## Coverage
 
@@ -143,26 +154,30 @@ The [offline inventory](port/tools/readme-translation.ts) compares the core UI w
 </details>
 <!-- translation:end -->
 
-## Download
-
-[Releases](https://github.com/fabriziosalmi/metalcode/releases): `MetalCode-<version>-darwin-arm64.dmg` for Apple silicon. The app is signed ad hoc and not notarized: the first time, open it from Finder with right-click, Open. It updates itself from this repository's releases.
-
 ## Build
 
-Rust (stable) with [cargo-gc](https://cargo-gc.leostera.dev) 0.2.0, [Bun](https://bun.sh) 1.4.5, Node.js 24 and [Zig](https://ziglang.org) 0.17 (it builds the terminal's libghostty-vt):
+On macOS 13 or later on Apple silicon you need:
+
+- [Xcode](https://developer.apple.com/xcode/) 26 or later, opened once, selected with `xcode-select`, and its [Metal Toolchain](https://developer.apple.com/documentation/xcode/downloading-and-installing-additional-xcode-components) (`xcodebuild -downloadComponent metalToolchain` if `xcrun metal --version` reports it missing);
+- Rust (stable) with [cargo-gc](https://cargo-gc.leostera.dev) 0.2.0, [Bun](https://bun.sh) 1.4.5, Node.js 24, [Zig](https://ziglang.org) 0.17.1 and [CMake](https://cmake.org).
 
 ```sh
 git clone --branch 1.151.0 --depth 1 https://github.com/microsoft/vscode upstream
 (cd upstream && npx -y pnpm@12.26.0 install && npx -y pnpm@12.26.0 run compile)
 cargo install cargo-gc --version 0.2.0 --locked
+port/tools/fetch-builtin-extensions
 bun port/tools/build-exthost
 (cd native && cargo gc build --release -p app)
 port/tools/package-app
 ```
 
-`port/tools/package-app` writes `native/target/MetalCode.app` and the update archive next to it. Before a release: `cargo gc clippy --workspace --all-targets --locked -- -D warnings` in `native`, and `port/tools/cargo-test -p app`.
+`port/tools/package-app` writes `native/target/MetalCode.app`, its update archive and the update feed entries next to it. Its header lists the options, among them `OUT` for the output path and `IDENTITY` and `NOTARIZE=1` for a Developer ID signature and notarization.
 
-How the port is tracked and checked: [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
+Before a pull request: `cargo gc clippy --workspace --all-targets --locked -- -D warnings` in `native`, and `port/tools/cargo-test -p <crate> <filter>` for what the change touches. CI runs on every pull request: the repository checks, clippy and the Linux tests, and the macOS tests when the change touches macOS code or the build.
+
+## Contributing and security
+
+How the port is tracked and checked: [CONTRIBUTING.md](CONTRIBUTING.md); instructions for coding agents: [AGENTS.md](AGENTS.md). Issues and pull requests about MetalCode belong here; a problem that RSCode has too is best fixed in [RSCode](https://github.com/rokartur/rscode), where MetalCode picks it up. Report a vulnerability privately as [SECURITY.md](SECURITY.md) describes.
 
 ## License
 
