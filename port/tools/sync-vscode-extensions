@@ -2,8 +2,7 @@
 // Syncs installed VS Code extensions (~/.vscode/extensions) into MetalCode (~/.metalcode/extensions)
 // using APFS Copy-on-Write clones (`cp -cR`) and rewrites extensions.json paths cleanly.
 //
-// Usage:
-//   port/tools/sync-vscode-extensions                # default Fab core suite
+// Usage (one of the two is required):
 //   port/tools/sync-vscode-extensions --all          # all extensions installed in VS Code
 //   port/tools/sync-vscode-extensions --only a.b,c.d # explicit comma-separated extension IDs
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,25 +18,17 @@ interface VsCodeExtEntry {
 	[key: string]: unknown;
 }
 
-const DEFAULT_IDS = [
-	'fabriziosalmi.code-metrics',
-	'fabriziosalmi.speedup-vscode',
-	'fabriziosalmi.l0-git',
-	'fabriziosalmi.agssh',
-	'fabriziosalmi.sec-audit-vscode',
-	'fabriziosalmi.git-infra',
-	'fabriziosalmi.l0-memory',
-	'slopless.vscode-slopless',
-];
-
 const args = process.argv.slice(2);
 const syncAll = args.includes('--all');
 const onlyIdx = args.indexOf('--only');
-const filterIds = syncAll
-	? null
-	: onlyIdx >= 0 && args[onlyIdx + 1]
-		? new Set(args[onlyIdx + 1].split(',').map(s => s.trim().toLowerCase()).filter(Boolean))
-		: new Set(DEFAULT_IDS.map(s => s.toLowerCase()));
+const onlyIds = onlyIdx >= 0 && args[onlyIdx + 1]
+	? new Set(args[onlyIdx + 1].split(',').map(s => s.trim().toLowerCase()).filter(Boolean))
+	: null;
+if (!syncAll && (!onlyIds || onlyIds.size === 0)) {
+	console.error('Usage: port/tools/sync-vscode-extensions --all | --only <id>[,<id>...]');
+	process.exit(2);
+}
+const filterIds = syncAll ? null : onlyIds;
 
 const home = homedir();
 const srcDir = process.env.VSCODE_EXTENSIONS_DIR ?? join(home, '.vscode/extensions');

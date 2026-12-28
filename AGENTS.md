@@ -1,5 +1,7 @@
 # RSCode agent instructions
 
+This repository is MetalCode, a macOS distribution of RSCode. Read [MetalCode](#metalcode) at the end first: where it differs from the RSCode rules below, it wins.
+
 RSCode is a Rust/GPUI port of VS Code 1.151.0 (README.md). Upstream VS Code is a checkout in `upstream/` (`VSCODE_SRC`), never edited: the upstream changes the port needs are `port/patches/*.patch` and `port/product.json`.
 
 The owner's message wins over this file. This file wins over a skill, a document and a comment in the code: where two of them disagree, follow the higher one and name the disagreement in the report.
@@ -62,11 +64,31 @@ Single-context: `GLOSSARY.md` at the root, extended by `/domain-modeling` when a
 
 ## MetalCode
 
-This repository is MetalCode, a fork of RSCode: `origin` is RSCode (`rokartur/rscode`), `metalcode` (`fabriziosalmi/metalcode`) is where MetalCode lives. These rules win over the RSCode rules above where they differ.
+This repository is MetalCode, a macOS distribution of RSCode. The remote `origin` is RSCode (`rokartur/rscode`); `metalcode` is MetalCode (`fabriziosalmi/metalcode`), a public repository. The rules here win over the RSCode rules above where they differ.
 
-- `main` on `metalcode` is the only long-lived branch. It is protected: no force push, no deletion, every change through a pull request.
-- One branch per piece of work: `fab/<topic>` from `main`, in its own worktree (`git worktree add ../rscode-ng-<topic> -b fab/<topic> main`), merged through a pull request to `main`. After the merge GitHub deletes the remote branch; remove the worktree and the local branch (`git worktree remove`, `git branch -d`).
+Repository and branches:
+
+- `main` on `metalcode` is the only long-lived branch. A ruleset protects it: no force push, no deletion, every change through a pull request.
+- One branch per piece of work: `fab/<topic>` from `main`, in its own worktree (`git worktree add ../<checkout>-<topic> -b fab/<topic> main`), merged through a pull request. GitHub deletes the remote branch after the merge; remove the worktree and the local branch (`git worktree remove`, `git branch -d`). Each worktree builds in its own `native/target`: never point two checkouts at one target directory.
 - Upstream sync: a branch `sync/<VS Code version>` from `main` that merges `origin/main`, through a pull request like any other change. What the merge drops from MetalCode goes in `port/notes.md`.
-- Releases: the tag `v<display version>` goes on a commit of `main` only, after `fab ship --repo rscode-ng` gives a valid receipt for that commit, and the release app is built from that commit. `port/product.json` `release` is bumped in a pull request before.
+- The history before the repository went public was rewritten to remove local paths. Never push a branch made from the old history; base every branch on the current `main`.
+
+Issues and pull requests:
+
+- MetalCode's own issues and pull requests live in `fabriziosalmi/metalcode`. A ledger row that names `rscode#N` still means an issue in `rokartur/rscode`.
+- Open pull requests with `.agents/skills/pr/SKILL.md`, but push to `metalcode` and open them against `fabriziosalmi/metalcode`, not the `rscode` remote the skill names.
+- A fix that RSCode needs too is best proposed to RSCode as well, so the next sync brings it back.
+
+Build, test and CI:
+
+- There is no Studio for MetalCode: build and test locally (`port/tools/cargo-test`, `cargo gc ...`). The rules above about `port/tools/studio` apply only where a Studio is reachable.
+- CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, as RSCode's. The release workflows (`macos.yml`, `windows.yml`, `microsoft-store.yml`) run by hand only.
+- `site/` is RSCode's website (rscode.app). MetalCode does not publish it, so the rule to update `site/` with `README.md` does not apply here.
+
+Releases:
+
+- MetalCode ships macOS on Apple silicon only. `port/product.json` `release` is bumped in a pull request first.
+- A release is built from a commit of `main` whose CI run is green, after `cargo gc clippy --workspace --all-targets --locked -- -D warnings` and the workspace tests pass on that commit locally too. `port/tools/package-app` with `IDENTITY` (a Developer ID Application identity) and `NOTARIZE=1` signs, notarizes and staples it; `spctl -a -vv` must report `source=Notarized Developer ID` before it is published.
+- The tag `v<display version>` goes on that commit. The release notes list the changes since the previous release, say how the build is signed, and carry a benchmark of the build against the previous release, both started from the same location (a bundle outside `/Applications` opens its first window later). They name a reduced benchmark as reduced.
 - Release archives, backups of installed builds and measurement runs stay outside the repository, never under `native/target`.
-- The repository is public. CI (`.github/workflows/ci.yml`) runs on every pull request and every push to `main`, as RSCode's. The release workflows (`macos.yml`, `windows.yml`, `microsoft-store.yml`) run by hand only: MetalCode builds, signs and notarizes its releases locally with `port/tools/package-app`.
+- Public text names no machine, host, local path or private tool: describe hardware by model (Mac mini M4, 16 GB).

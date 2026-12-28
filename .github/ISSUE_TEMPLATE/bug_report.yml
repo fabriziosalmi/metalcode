@@ -36,12 +36,11 @@ body:
     id: app_version
     attributes:
       label: Application version
-      description: Pick the release shown in Help > About.
+      description: Pick the release shown in MetalCode > About MetalCode.
       options:
         # release-options:start
-        - "1.151.0.1 - latest"
-        - "1.150.0.1"
-        - "1.148.0.4-insider"
+        - "1.151.0.3 - latest"
+        - "1.151.0.2"
         # release-options:end
         - Other / not listed
     validations:
@@ -51,25 +50,13 @@ body:
     attributes:
       label: Other application version (optional)
       description: Complete this only when you selected "Other / not listed".
-      placeholder: 1.148.0-insider
-  - type: dropdown
-    id: platform
-    attributes:
-      label: Platform
-      description: Pick every platform this affects.
-      multiple: true
-      options:
-        - macOS
-        - Windows
-        - Linux
-    validations:
-      required: true
+      placeholder: 1.151.0.1
   - type: input
     id: os_version
     attributes:
-      label: Operating system (name + version)
-      description: Include platform and version.
-      placeholder: macOS 26.5.1, Windows 11 24H2, Ubuntu 24.04
+      label: macOS version and Mac model
+      description: MetalCode runs on macOS 13 or later on Apple silicon.
+      placeholder: macOS 26.5.1, MacBook Pro M4 Pro
     validations:
       required: true
   - type: markdown
