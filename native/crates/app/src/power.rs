@@ -31,6 +31,7 @@ pub enum ThreadQos {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemoryPressure {
+    #[cfg_attr(not(target_os = "macos"), expect(dead_code, reason = "only the macOS memory pressure source (power/macos.rs) sends it"))]
     Warning,
     Critical,
 }

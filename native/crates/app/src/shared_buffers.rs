@@ -29,13 +29,13 @@ pub fn intern_readonly_buffer(path: &Path, mtime: SystemTime, len: u64, content:
 
 /// An in-RAM LZ4-compressed text buffer (via Apple `libcompression` on macOS) for hibernating inactive tabs or
 /// scrollback slices while retaining sub-millisecond decompression on focus.
-#[cfg_attr(not(test), expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by unit tests"))]
+#[cfg_attr(not(all(test, target_os = "macos")), expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by the macOS unit test"))]
 pub struct CompressedTextBuffer {
     compressed: Vec<u8>,
     original_len: usize,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by unit tests"))]
+#[cfg_attr(not(all(test, target_os = "macos")), expect(dead_code, reason = "in-RAM LZ4 buffer hibernation verified by the macOS unit test"))]
 impl CompressedTextBuffer {
     pub fn compress(text: &str) -> Option<Self> {
         let compressed = crate::power::lz4_compress(text.as_bytes())?;

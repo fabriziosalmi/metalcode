@@ -786,7 +786,9 @@ mod tests {
         let line = stdout.find("threads ").and_then(|at| stdout[at..].lines().next()).unwrap_or_default();
         let numbers: Vec<usize> = line.split(' ').filter_map(|word| word.parse().ok()).collect();
         let [first, last, correlated] = numbers[..] else { panic!("no result: {stdout}") };
-        assert!(last <= first, "threads grew from {first} to {last} over 200 rounds of watch and unwatch");
+        // Leaked watchers add about four threads a round (11 to 807 over 200 rounds when `$unwatch` keeps them); a hosted
+        // runner can start one thread of its own meanwhile (7 to 8 on macOS arm64 in CI).
+        assert!(last <= first + 4, "threads grew from {first} to {last} over 200 rounds of watch and unwatch");
         assert_eq!(correlated, 0);
     }
 }
