@@ -1,6 +1,6 @@
 name: Microsoft Store
 
-# MetalCode runs this workflow by hand only: GitHub's runners bill a private repository by the minute (AGENTS.md, MetalCode).
+# MetalCode runs this workflow by hand only: it builds, signs and notarizes its releases locally with port/tools/package-app (AGENTS.md, MetalCode).
 on:
   workflow_dispatch:
 

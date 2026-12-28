@@ -4,7 +4,7 @@ name: Windows
 # (port/tools/windows-build only cross-compiles them), smoke-runs the build and its package, then packages the zip
 # (port/tools/package-windows) and the user setup (port/tools/windows/user-setup), installs the setup silently,
 # updates an installed lower release in place from a local feed and uploads both. Release tags also run the signed build; publishing a release stays a manual step (port/notes.md "Update feed").
-# MetalCode runs this workflow by hand only: GitHub's runners bill a private repository by the minute (AGENTS.md, MetalCode).
+# MetalCode runs this workflow by hand only: it builds, signs and notarizes its releases locally with port/tools/package-app (AGENTS.md, MetalCode).
 on:
   workflow_dispatch:
     inputs:
