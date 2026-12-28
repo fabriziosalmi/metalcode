@@ -1,34 +1,30 @@
 <p align="center">
-  <img src="port/AppIcon.icon/Assets/metalcode.png" alt="" width="128" height="128">
+  <img src="port/AppIcon.icon/Assets/metalcode.png" alt="" width="112" height="112">
 </p>
 
 <h1 align="center">MetalCode</h1>
 
 <p align="center">
-  Visual Studio Code 1.151.0, rebuilt natively in Rust, for macOS on Apple silicon
+  <b>Visual Studio Code, native on the Mac.</b><br>
+  The VS Code workbench rebuilt in Rust and drawn with Metal, with your extensions, settings and keyboard shortcuts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/fabriziosalmi/metalcode/releases/latest"><b>Download</b></a>
-  &nbsp;·&nbsp;
-  <a href="#what-metalcode-changes">What MetalCode changes</a>
-  &nbsp;·&nbsp;
-  <a href="#memory">Memory</a>
-  &nbsp;·&nbsp;
-  <a href="#coverage">Coverage</a>
-  &nbsp;·&nbsp;
-  <a href="#build">Build</a>
+  <a href="https://github.com/fabriziosalmi/metalcode/releases/latest"><b>Download for Apple silicon</b></a><br>
+  <sub>macOS 13 or later · Signed and notarized by Apple · Updates itself</sub>
 </p>
 
-MetalCode is a macOS distribution of [RSCode](https://github.com/rokartur/rscode) by Artur Rok, which rebuilds VS Code 1.151.0 as a native application in Rust on [GPUI](https://www.gpui.rs). The workbench, the editor and the services are Rust. Extensions run unchanged in VS Code's own extension host, on Bun, and install from [Open VSX](https://open-vsx.org).
+## Start in a minute
 
-MetalCode follows RSCode's main branch and adds the changes below. Everything else, and the credit for it, belongs to RSCode.
+1. Open the disk image and drag MetalCode to Applications.
+2. Open MetalCode. On the first start it offers to import your settings, keyboard shortcuts, snippets and extensions from VS Code, Cursor or VSCodium. The same import is in the Command Palette later: **Preferences: Import from VS Code, Cursor or VSCodium...**
+3. To open folders from a terminal, run **Shell Command: Install 'metalcode' command in PATH** from the Command Palette, then `metalcode .` in any folder.
 
-## Download
-
-Get `MetalCode-<version>-darwin-arm64.dmg` from the [latest release](https://github.com/fabriziosalmi/metalcode/releases/latest). It needs macOS 13 or later on Apple silicon. The app is signed with a Developer ID and notarized by Apple, so it opens with a double click, and it updates itself from this repository's releases.
+Extensions install from [Open VSX](https://open-vsx.org) and run unchanged in VS Code's own extension host. MetalCode leaves out VS Code's AI features, Microsoft sign-in and services, telemetry and remote development, and the import skips their settings and extensions.
 
 To check a download, compare its SHA-256 (`shasum -a 256 <file>`) with the digest GitHub lists for that file in the release, and after installing run `spctl -a -vv /Applications/MetalCode.app`, which must report `source=Notarized Developer ID`.
+
+MetalCode follows [RSCode](https://github.com/rokartur/rscode) by Artur Rok, which rebuilds VS Code 1.151.0 in Rust on [GPUI](https://www.gpui.rs), and adds the changes below. Everything else, and the credit for it, belongs to RSCode.
 
 ## What MetalCode changes
 
