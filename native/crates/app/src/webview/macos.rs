@@ -1,8 +1,9 @@
 //! platform/webview on macOS: a WKWebView added as a child of GPUI's NSView, loading upstream's host page
 //! (src/vs/workbench/contrib/webview/browser/pre/index.html) the way webviewElement.ts loads it in an iframe.
-//! Two seams differ from Electron: a WKURLSchemeHandler on `https` answers what the service worker answers there
-//! (the host page files and `https://*.vscode-resource.vscode-cdn.net` resources, other https through NSURLSession),
-//! and a WKScriptMessageHandler stands in for the window `message` event that hands the host the MessagePort.
+//! The host page is at `vscode-webview://<hash>/`, as on Electron, served by a WKURLSchemeHandler on that scheme.
+//! Two seams differ from Electron: the same handler on `https` answers what the service worker answers there
+//! (`https://*.vscode-resource.vscode-cdn.net` resources, other https through NSURLSession), and a
+//! WKScriptMessageHandler stands in for the window `message` event that hands the host the MessagePort.
 
 use std::cell::{OnceCell, RefCell};
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ use objc2_web_kit::WKProcessPool;
 use objc2_web_kit::{WKContentRuleList, WKContentRuleListStore, WKScriptMessage, WKScriptMessageHandler, WKURLSchemeHandler, WKURLSchemeTask, WKUserContentController, WKUserScript, WKUserScriptInjectionTime, WKWebView, WKWebViewConfiguration, WKWebsiteDataStore};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use super::{BRIDGE_SCRIPT, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview};
+use super::{BRIDGE_SCRIPT, HOST_SCHEME, HTTP_LOOPBACK_ONLY_RULES, MESSAGE_HANDLER, Resources, Response, Webview};
 
 /// The native view of a webview, which `place` shows.
 pub type View = Retained<WKWebView>;
@@ -230,6 +231,9 @@ fn web_view(resources: Rc<Resources>, url: String) -> View {
     let handler = SchemeHandler::new(mtm, SchemeState { resources: resources.clone(), tasks: RefCell::default(), session: OnceLock::new() });
     // SAFETY: allow_https_scheme_handler ran, so WebKit takes a handler for https instead of raising; the configuration retains `handler`.
     unsafe { configuration.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*handler)), &NSString::from_str("https")) };
+    // The host page's own scheme, which WebKit does not handle itself; the configuration retains `handler`.
+    // SAFETY: main thread; `vscode-webview` is no scheme `+[WKWebView handlesURLScheme:]` claims.
+    unsafe { configuration.setURLSchemeHandler_forURLScheme(Some(ProtocolObject::from_ref(&*handler)), &NSString::from_str(HOST_SCHEME)) };
     // A frame goes fullscreen only with its `allow=fullscreen` (`WebviewOptions.allowFullscreen`, index.html), as in
     // Electron, where element fullscreen is on; WebKit's default is off.
     // SAFETY: main thread; `preferences` is the configuration's, and the setter exists from macOS 12.3 (the app needs 13.0).
@@ -531,8 +535,11 @@ impl SchemeHandler {
         // SAFETY: WebKit passes a valid task, on the main thread.
         let request = unsafe { task.request() };
         let Some(url) = request.URL() else { return respond(task, (404, Vec::new(), Vec::new())) };
-        let host = url.host().map(|host| host.to_string().to_ascii_lowercase()).unwrap_or_default();
         let path = url.path().map(|path| path.to_string()).unwrap_or_default();
+        if url.scheme().is_some_and(|scheme| scheme.to_string() == HOST_SCHEME) {
+            return respond(task, self.ivars().resources.host_page_file(&path));
+        }
+        let host = url.host().map(|host| host.to_string().to_ascii_lowercase()).unwrap_or_default();
         let query = url.query().map(|query| crate::uri::percent_decode(&query.to_string())).unwrap_or_default();
         let range = request.valueForHTTPHeaderField(&NSString::from_str("Range")).map(|range| range.to_string());
         let state = self.ivars();
