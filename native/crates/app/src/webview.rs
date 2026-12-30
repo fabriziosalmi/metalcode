@@ -63,8 +63,11 @@ pub const EDIT_CONTEXT_SUPPORTED: bool = true;
 pub const DRAWN_BY_GPUI: bool = cfg!(target_os = "linux");
 
 const RESOURCE_AUTHORITY: &str = "vscode-resource.vscode-cdn.net";
-/// The host page's site; index.html only checks that the hostname starts with the parent origin hash.
+/// The host page's site on Linux and Windows; index.html only checks that the hostname starts with the parent origin hash.
 const HOST_SITE: &str = "vscode-webview.vscode-cdn.net";
+/// network.ts `Schemas.vscodeWebview`, the host page's scheme on macOS, as on Electron.
+#[cfg(target_os = "macos")]
+const HOST_SCHEME: &str = "vscode-webview";
 /// `window.origin` of the Electron workbench, which index.html hashes into the host name.
 const PARENT_ORIGIN: &str = "vscode-file://vscode-app";
 const MESSAGE_HANDLER: &str = "vscodeWebviewHost";
@@ -280,14 +283,7 @@ impl Resources {
     /// gets the answer now or once the file service read it; `false` for another host, which goes to the network.
     fn serve(&self, host: &str, path: &str, query: &str, range: Option<String>, respond: impl FnOnce(Response) + 'static) -> bool {
         if is_subdomain(host, HOST_SITE) {
-            let name = path.trim_start_matches('/');
-            // `join` puts a drive (`C:/`) or UNC path in place of pre_dir: only plain names stay inside it.
-            let inside = Path::new(name).components().all(|component| matches!(component, Component::Normal(_)));
-            let file = self.pre_dir.join(name);
-            respond(match inside.then(|| std::fs::read(&file)) {
-                Some(Ok(bytes)) => (200, vec![("Content-Type", mime_type(&file).to_string())], bytes),
-                _ => (404, Vec::new(), Vec::new()),
-            });
+            respond(self.host_page_file(path));
             return true;
         }
         if !is_subdomain(host, RESOURCE_AUTHORITY) {
@@ -311,6 +307,18 @@ impl Resources {
         let read = ResourceRead { resource, respond };
         let _ = self.events.unbounded_send(WebviewEvent { id: self.id.clone(), channel: "load-resource".into(), data: Value::Null, read: Some(read) });
         true
+    }
+
+    /// A file of the host page (`pre/`) at `path`, whatever the host: index.html checks the host name itself.
+    fn host_page_file(&self, path: &str) -> Response {
+        let name = path.trim_start_matches('/');
+        // `join` puts a drive (`C:/`) or UNC path in place of pre_dir: only plain names stay inside it.
+        let inside = Path::new(name).components().all(|component| matches!(component, Component::Normal(_)));
+        let file = self.pre_dir.join(name);
+        match inside.then(|| std::fs::read(&file)) {
+            Some(Ok(bytes)) => (200, vec![("Content-Type", mime_type(&file).to_string())], bytes),
+            _ => (404, Vec::new(), Vec::new()),
+        }
     }
 }
 
@@ -516,7 +524,13 @@ fn host_page_url(id: &str, origin: &str, extension_id: &str) -> String {
         ("disableServiceWorker", "true"),
     ];
     let query: Vec<String> = params.iter().map(|(key, value)| format!("{key}={}", query_escape(value))).collect();
-    format!("https://{}.{HOST_SITE}/index.html?{}", parent_origin_hash(PARENT_ORIGIN, origin), query.join("&"))
+    let hash = parent_origin_hash(PARENT_ORIGIN, origin);
+    // electron-browser/webviewElement.ts `webviewContentEndpoint`: the desktop host page is `vscode-webview://<hash>`,
+    // the origin pages list as a frame ancestor (`frame-ancestors vscode-webview:`), where the web endpoint is not.
+    #[cfg(target_os = "macos")]
+    return format!("{HOST_SCHEME}://{hash}/index.html?{}", query.join("&"));
+    #[cfg(not(target_os = "macos"))]
+    format!("https://{hash}.{HOST_SITE}/index.html?{}", query.join("&"))
 }
 
 /// A `{ channel, data }` the bridge script posted to the native message handler, as the event of webview `id`.
@@ -954,6 +968,17 @@ mod tests {
     fn hashes_the_parent_origin_as_index_html_checks_it() {
         // index.html's inlined `parentOriginHash` run under Bun with the same arguments.
         assert_eq!(parent_origin_hash(PARENT_ORIGIN, "abc"), "003bfr8fddskskjr7sckuom7b7mci25b6n20ugb6ls6e92cu23f0");
+    }
+
+    /// The host page is at the origin Electron gives it, `vscode-webview://<parentOriginHash>`: pages such as
+    /// Antigravity's local server allow only that origin as their frame ancestor (`frame-ancestors vscode-webview:`).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_host_page_is_at_the_electron_webview_origin() {
+        let url = host_page_url("id1", "abc", "publisher.name");
+        let hash = parent_origin_hash(PARENT_ORIGIN, "abc");
+        assert!(url.starts_with(&format!("vscode-webview://{hash}/index.html?id=id1&")), "{url}");
+        assert!(url.contains("&parentOrigin=vscode-file%3A%2F%2Fvscode-app&"), "{url}");
     }
 
     #[test]
