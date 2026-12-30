@@ -37,9 +37,9 @@ use std::os::unix::net::{UnixListener as Listener, UnixStream as Stream};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, ExitStatus};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use frame::{Frame, FrameReader, FrameType, encode_frame};
@@ -279,9 +279,54 @@ struct WriterState {
     incoming_id: u32,
 }
 
-/// A started extension host. Dropping it sends Terminate and kills the process.
+/// extensionHostStarter.ts `extensionHostGraceTimeMs`: how long a host told to terminate has to deactivate its
+/// extensions and exit before it is killed.
+pub const GRACE_TIME: Duration = Duration::from_millis(6000);
+
+/// The hosts `ExtensionHost::start` started that have not exited yet.
+static RUNNING: Running = Running { count: Mutex::new(0), changed: Condvar::new() };
+
+/// A count of running hosts, and the condition `wait_for_exits` waits on.
+struct Running {
+    count: Mutex<usize>,
+    changed: Condvar,
+}
+
+impl Running {
+    fn started(&'static self) -> Counted {
+        *self.count.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+        Counted(self)
+    }
+
+    fn wait_until_none(&self, max: Duration) -> bool {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        let (count, _) = self.changed.wait_timeout_while(count, max, |count| *count > 0).unwrap_or_else(PoisonError::into_inner);
+        *count == 0
+    }
+}
+
+/// One host of a `Running` count, counted until it is dropped once the host has exited.
+struct Counted(&'static Running);
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        *self.0.count.lock().unwrap_or_else(PoisonError::into_inner) -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+/// extensionHostStarter.ts `onWillShutdown` joining `_waitForAllExit`: the app quits once every host it started has
+/// exited, the hosts that outlast their grace time killed by their `Drop`, or after `max`. True when all have exited.
+pub fn wait_for_exits(max: Duration) -> bool {
+    RUNNING.wait_until_none(max)
+}
+
+/// A started extension host. Dropping it sends Terminate and kills the process if it has not exited after `GRACE_TIME`.
 pub struct ExtensionHost {
-    pub child: Child,
+    /// `None` once `Drop` handed the process to the thread that waits for its exit.
+    child: Option<Child>,
+    /// Counts the host in `RUNNING` until it has exited; `None` for a test's `silent` host.
+    running: Option<Counted>,
     writer: Arc<Mutex<WriterState>>,
     incoming: Receiver<Incoming>,
     socket_path: PathBuf,
@@ -329,7 +374,7 @@ impl ExtensionHost {
         let Inbox { sender, receiver: incoming } = options.inbox;
         spawn_reader(reader_stream, writer.clone(), sender);
 
-        let host = ExtensionHost { child, writer, incoming, socket_path };
+        let host = ExtensionHost { child: Some(child), running: Some(RUNNING.started()), writer, incoming, socket_path };
         host.expect_one_byte(MESSAGE_READY)?;
         host.send(serde_json::to_vec(init_data)?);
         host.expect_one_byte(MESSAGE_INITIALIZED)?;
@@ -370,6 +415,16 @@ impl ExtensionHost {
         self.send(vec![MESSAGE_TERMINATE]);
     }
 
+    /// The host process's id.
+    pub fn pid(&self) -> u32 {
+        self.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Waits for the host process to exit.
+    pub fn wait(&mut self) -> std::io::Result<ExitStatus> {
+        self.child.as_mut().map_or_else(|| Err(std::io::Error::other("the host was dropped")), Child::wait)
+    }
+
     /// A host that never sends anything, over a socket pair whose other end is `peer`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn silent(inbox: Inbox) -> (Self, Stream) {
@@ -380,17 +435,42 @@ impl ExtensionHost {
         // Windows has no sleep command: ping waits a second between its 61 echoes.
         let child = if cfg!(windows) { Command::new("ping").args(["-n", "61", "127.0.0.1"]).stdout(std::process::Stdio::null()).spawn() } else { Command::new("sleep").arg("60").spawn() };
         let child = child.unwrap();
-        (ExtensionHost { child, writer, incoming, socket_path: PathBuf::new() }, peer)
+        (ExtensionHost { child: Some(child), running: None, writer, incoming, socket_path: PathBuf::new() }, peer)
     }
 }
 
 impl Drop for ExtensionHost {
+    /// localProcessExtensionHost.ts `disconnect`: Terminate, then the main process's `waitForExit(extensionHostGraceTimeMs)`,
+    /// on a thread of its own so a restart does not wait for the old host. Killed at once, the host never ran its
+    /// extensions' `deactivate`, and the processes they started (Antigravity's `agy` server) outlived it.
     fn drop(&mut self) {
         self.terminate();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = std::fs::remove_file(&self.socket_path);
+        let socket_path = std::mem::take(&mut self.socket_path);
+        let Some(child) = self.child.take() else { return };
+        let running = self.running.take();
+        let ended = std::thread::Builder::new().name("exthost-exit".into()).spawn(move || {
+            end_after_grace(child, GRACE_TIME);
+            let _ = std::fs::remove_file(&socket_path);
+            drop(running);
+        });
+        if let Err(error) = ended {
+            eprintln!("[exthost] could not wait for the host to exit: {error}");
+        }
     }
+}
+
+/// The exit status of `child`, killed if it is still running after `grace`.
+fn end_after_grace(mut child: Child, grace: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + grace;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    let _ = child.kill();
+    child.wait().ok()
 }
 
 fn spawn_reader(mut stream: Stream, writer: Arc<Mutex<WriterState>>, sender: Sender<Incoming>) {
@@ -527,6 +607,43 @@ mod linux_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// localProcessExtensionHost.ts `disconnect`: a host told to terminate keeps the exit it reaches within the grace
+    /// time (its extensions deactivated), and is killed once the grace time is over.
+    #[cfg(unix)]
+    #[test]
+    fn a_terminated_host_has_the_grace_time_to_exit_before_it_is_killed() {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(GRACE_TIME, Duration::from_millis(6000), "extensionHostStarter.ts extensionHostGraceTimeMs");
+        let exits = Command::new("sh").args(["-c", "sleep 0.2; exit 3"]).spawn().unwrap();
+        let status = end_after_grace(exits, Duration::from_secs(5)).unwrap();
+        assert_eq!((status.code(), status.signal()), (Some(3), None), "a host that exits in time is not killed");
+        let started = Instant::now();
+        let stays = Command::new("sleep").arg("60").spawn().unwrap();
+        let status = end_after_grace(stays, Duration::from_millis(300)).unwrap();
+        assert_eq!(status.signal(), Some(9), "a host still running after the grace time is killed (SIGKILL)");
+        assert!(started.elapsed() >= Duration::from_millis(300), "not before the grace time is over");
+    }
+
+    /// `wait_for_exits`: the wait ends when the last counted host has exited, and not before, or after its `max`.
+    #[test]
+    fn the_quit_waits_for_the_running_hosts_to_exit() {
+        static HOSTS: Running = Running { count: Mutex::new(0), changed: Condvar::new() };
+        assert!(HOSTS.wait_until_none(Duration::ZERO), "no host, no wait");
+        let (first, second) = (HOSTS.started(), HOSTS.started());
+        let started = Instant::now();
+        assert!(!HOSTS.wait_until_none(Duration::from_millis(100)), "hosts still running");
+        assert!(started.elapsed() >= Duration::from_millis(100), "waited for the whole max");
+        drop(first);
+        let exits = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(second);
+        });
+        let started = Instant::now();
+        assert!(HOSTS.wait_until_none(Duration::from_secs(5)), "the last host exited");
+        assert!(started.elapsed() < Duration::from_secs(5), "the wait ended with the last host");
+        exits.join().unwrap();
+    }
 
     /// `bun --version` output and the gate the extension host start applies to it. The packaged app bundles
     /// 1.4.5; an older Bun on PATH (a development run) must be refused by name, not by a missing native module.

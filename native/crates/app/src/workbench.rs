@@ -1297,7 +1297,10 @@ impl Workbench {
             workbench.store_editor_resolver_cache();
             workbench.store_active_side_bar_container();
             workbench.save_named_layout_on_shutdown();
-            async {}
+            // lifecycleMainService.ts `onWillShutdown` joining extensionHostStarter.ts `_waitForAllExit`: polled after
+            // the windows are gone, so every session has sent its host Terminate. It blocks GPUI's `shutdown` past its
+            // `SHUTDOWN_TIMEOUT`, as upstream's quit waits for its hosts; a host that outlasts its grace time is killed.
+            async { exthost::wait_for_exits(exthost::GRACE_TIME + std::time::Duration::from_millis(500)); }
         })
         .detach();
         cx.on_release(|workbench, cx| {
